@@ -274,7 +274,7 @@ impl<'a> Ctx<'a> {
             .filter_map(|i| if let Item::Func(f) = i { Some(f.line) } else { None })
             .filter(|l| *l <= line)
             .max()?;
-        self.locals.iter().filter(|l| l.file == self.file && l.name == name && l.line >= start && l.line <= line).next_back()
+        self.locals.iter().rfind(|l| l.file == self.file && l.name == name && l.line >= start && l.line <= line)
     }
 
     pub fn resolve(&self, chain: &[String], line: u32, line_text: &str) -> Option<Sym<'a>> {
