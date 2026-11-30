@@ -19,8 +19,8 @@ pub fn total(n: Int) -> Int {
 
 fn level_name(l: cfg.Level) -> Str {
     match l {
-        cfg.Level.Low => "low",
-        cfg.Level.High(n) => "high " + str(n),
+        cfg.Level.Low => "low"
+        cfg.Level.High(n) => "high " + str(n)
     }
 }
 

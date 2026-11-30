@@ -307,6 +307,21 @@ pub fn resolve(l: &Loaded) -> Result<Resolved, Vec<Diag>> {
     let mut display = Vec::new();
     let mut errors = Vec::new();
     let mut host_names = HashMap::new();
+    for u in &l.units {
+        // Report duplicates first: member lookups below would pick one of them.
+        let mut seen = HashSet::new();
+        for it in &u.ast.items {
+            if matches!(it, Item::Func(f) if f.kind == FuncKind::Test) {
+                continue;
+            }
+            if !seen.insert(it.name()) {
+                errors.push(Diag { file: u.ast.file.clone(), line: it.line(), col: 0, msg: format!("`{}` is declared twice", it.name()) });
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     for (ui, u) in l.units.iter().enumerate() {
         let mut sc = Scope { loaded: l, unit: ui, decls: all_decls.clone(), names: HashMap::new(), aliases: HashMap::new(), file: u.ast.file.clone(), errors: vec![] };
         sc.build();
