@@ -1,7 +1,7 @@
-//! ZAL 0.2 features on Cranelift machine code: the VM's durable-execution
-//! suite (`vm/tests/durable.rs`) re-run with every function JIT-compiled,
-//! plus a differential crash/resume test that compares the VM and Cranelift
-//! step by step.
+//! ZAL 0.2 features on Cranelift machine code: the VM's durable-execution and
+//! secret suites (`vm/tests/durable.rs`, `vm/tests/secret.rs`) re-run with
+//! every function JIT-compiled, plus a differential crash/resume test that
+//! compares the VM and Cranelift step by step.
 
 mod cl_vm {
     use std::ops::{Deref, DerefMut};
@@ -41,6 +41,12 @@ mod durable {
     #[allow(unused_imports)]
     use super::cl_vm::Vm;
     include!("../../../vm/tests/durable.rs");
+}
+
+mod secret {
+    #[allow(unused_imports)]
+    use super::cl_vm::Vm;
+    include!("../../../vm/tests/secret.rs");
 }
 
 mod differential {

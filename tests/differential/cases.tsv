@@ -386,7 +386,6 @@ d20_extern_basic|t_res_err_int|[]|basic.json|all.json|-|
 d20_extern_basic|t_bool|[]|basic.json|all.json|-|
 d20_extern_basic|t_net|[]|basic.json|all.json|-|
 d20_extern_basic|t_file|[]|basic.json|all.json|-|
-d20_extern_basic|t_secret|[]|basic.json|all.json|-|
 d20_extern_basic|t_worker|[]|basic.json|all.json|-|
 d20_extern_basic|t_deploy|[]|basic.json|all.json|-|
 d20_extern_basic|t_res_echo|["e"]|basic.json|all.json|-|

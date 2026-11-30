@@ -382,7 +382,7 @@ fn ty_tag(t: &zal_ir::Ty) -> Option<u8> {
         Ty::Record(_) => 8,
         Ty::Option(_) | Ty::Result(..) | Ty::Enum(_) => 9,
         Ty::Task(_) => 10,
-        Ty::Var(_) | Ty::Never => return None,
+        Ty::Var(_) | Ty::Never | Ty::Secret(_) => return None,
     })
 }
 

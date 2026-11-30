@@ -403,6 +403,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             _ => return Err("internal: checkpoint scope".into()),
         }
+        // The checker keeps secrets out of checkpoint results; refuse anyway
+        // rather than write plaintext (or a placeholder) to durable storage.
+        if value::has_secret(v) {
+            return Err(format!("checkpoint `{key}` returned a secret; secrets are never journaled"));
+        }
         let ty = &self.prog.functions[body as usize].ret;
         let j = value::to_json(v, ty, self.prog);
         d.store.put(&d.run_id, key, JournalEntry { value: j }).map_err(|m| format!("journal: {m}"))?;

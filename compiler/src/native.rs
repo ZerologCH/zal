@@ -92,7 +92,8 @@ pub fn rty(t: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Str => "Str".into(),
         Ty::Dur => "Dur".into(),
-        Ty::Unit | Ty::Never | Ty::Var(_) => "()".into(),
+        // Secret: `generate` refuses IR v2 programs before any type is emitted.
+        Ty::Unit | Ty::Never | Ty::Var(_) | Ty::Secret(_) => "()".into(),
         Ty::List(a) => format!("List<{}>", rty(a)),
         Ty::Map(a) => format!("Map<{}>", rty(a)),
         Ty::Option(a) => format!("Option<{}>", rty(a)),

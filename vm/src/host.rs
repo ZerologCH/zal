@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 use zal_ir::{Extern, Program, Ty};
 
-use crate::value::{from_json, to_json, zero, Value};
+use crate::value::{from_json, to_json_host, zero, Value};
 
 /// Facts of a durable run, given to the host before anything executes.
 pub struct RunInfo<'a> {
@@ -155,6 +155,9 @@ pub struct MockHost {
     results: FxMap<u64, Value>,
     pub log: Vec<String>,
     pub record: bool,
+    /// With `record`: the arguments of every call as the host received them
+    /// (secrets in clear, as a real tool would see them).
+    pub arg_log: Vec<J>,
     /// Sum of the char lengths of Str argument `checksum_arg` over all calls,
     /// so benchmarks can prove every implementation did identical work.
     pub checksum_arg: Option<usize>,
@@ -232,7 +235,16 @@ impl MockHost {
             });
         }
         if cfg.echo {
-            let first = args.into_iter().nth(cfg.echo_arg).unwrap_or(Value::Unit);
+            let mut first = args.into_iter().nth(cfg.echo_arg).unwrap_or(Value::Unit);
+            // Echoing a secret into a plain result would mistype it: the mock
+            // answers with the redaction marker instead.
+            let secret_out = match &ext.ret {
+                Ty::Result(a, _) => a.contains_secret(),
+                t => t.contains_secret(),
+            };
+            if crate::value::has_secret(&first) && !secret_out {
+                first = crate::value::str_val(crate::value::REDACTED);
+            }
             return Ok(match ext.ret {
                 Ty::Result(_, _) => Value::Variant(0, Some(Rc::new(first))),
                 _ => first,
@@ -249,6 +261,8 @@ impl Host for MockHost {
     fn call(&mut self, id: u64, ext: &Extern, args: Vec<Value>, prog: &Program) -> Reply {
         if self.record {
             self.log.push(ext.name.clone());
+            let a: serde_json::Map<String, J> = ext.params.iter().zip(args.iter()).map(|((n, t), v)| (n.clone(), to_json_host(v, t, prog))).collect();
+            self.arg_log.push(J::Object(a));
         }
         if let Some(Value::Str(s)) = self.checksum_arg.and_then(|i| args.get(i)) {
             self.checksum += s.len() as u64;
@@ -369,7 +383,9 @@ impl JsonlHost {
     }
 
     fn request(id: u64, ext: &Extern, args: &[Value], prog: &Program) -> J {
-        let a: serde_json::Map<String, J> = ext.params.iter().zip(args.iter()).map(|((n, t), v)| (n.clone(), to_json(v, t, prog))).collect();
+        // Parameters declared Secret<T> reach the tool in clear: that is
+        // what the program asked the broker to allow.
+        let a: serde_json::Map<String, J> = ext.params.iter().zip(args.iter()).map(|((n, t), v)| (n.clone(), to_json_host(v, t, prog))).collect();
         json!({ "id": id, "tool": ext.name, "effect": ext.effect, "args": a })
     }
 

@@ -19,6 +19,12 @@ fn checkpoint_programs_are_refused_cleanly() {
 }
 
 #[test]
+fn secret_programs_are_refused_cleanly() {
+    let p = compile("module t\nextern secret k() -> Secret<Str>\nextern tool u(k: Secret<Str>) -> Int\ntask f() -> Int requires secret.k, tool.u { u(k()) }\n");
+    assert_refused(&p, "Secret<T>");
+}
+
+#[test]
 fn zal_0_1_programs_still_compile() {
     let p = compile("module t\nfn f(n: Int) -> Int {\n    let mut s = 0\n    for i in range(n) { s = s + i }\n    s\n}\n");
     assert_eq!(p.ir_version, 1);

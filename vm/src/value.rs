@@ -78,7 +78,46 @@ pub enum Value {
     Record(Rc<[Value]>),
     Variant(u16, Option<Rc<Value>>),
     Task(u32),
+    /// `Secret<T>` (tag 11): the host's JSON for the value, opaque to ZAL code.
+    Secret(Rc<SecretBox>),
 }
+
+/// Plaintext of a secret value. `Debug` and `Display` print `<redacted>`;
+/// the bytes are zeroed when the last reference drops. Only a host adapter
+/// reads the plaintext, through [`SecretBox::expose_json`] or
+/// [`to_json_host`]; copies made by the JSON layer at that boundary are
+/// outside the VM's control.
+pub struct SecretBox(Vec<u8>);
+
+impl SecretBox {
+    pub fn new(j: &J) -> SecretBox {
+        SecretBox(serde_json::to_vec(j).unwrap_or_default())
+    }
+
+    /// The plaintext as JSON. For host adapters handing the value to a tool.
+    pub fn expose_json(&self) -> J {
+        serde_json::from_slice(&self.0).unwrap_or(J::Null)
+    }
+}
+
+impl std::fmt::Debug for SecretBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretBox {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            *b = 0;
+        }
+        // Keep the zeroing from being optimized away as a dead store.
+        std::hint::black_box(&self.0);
+    }
+}
+
+/// Text that stands in for every secret in output, traces and errors.
+pub const REDACTED: &str = "<redacted>";
 
 impl PartialEq for Value {
     fn eq(&self, o: &Value) -> bool {
@@ -93,6 +132,8 @@ impl PartialEq for Value {
             (Map(a), Map(b)) => a == b,
             (Variant(t1, p1), Variant(t2, p2)) => t1 == t2 && p1 == p2,
             (Task(a), Task(b)) => a == b,
+            // Identity only: secrets are never compared by content.
+            (Secret(a), Secret(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -136,6 +177,7 @@ impl std::fmt::Display for Value {
             Value::Variant(t, None) => write!(f, "#{t}"),
             Value::Variant(t, Some(p)) => write!(f, "#{t}({p})"),
             Value::Task(id) => write!(f, "<task {id}>"),
+            Value::Secret(_) => f.write_str(REDACTED),
         }
     }
 }
@@ -165,12 +207,46 @@ pub fn zero(ty: &Ty, p: &Program) -> Value {
             Some(v) => Value::Variant(0, v.1.as_ref().map(|t| Rc::new(zero(t, p)))),
             None => Value::Unit,
         },
+        Ty::Secret(t) => Value::Secret(Rc::new(SecretBox::new(&to_json(&zero(t, p), t, p)))),
         _ => Value::Unit,
     }
 }
 
+/// JSON of a value by its declared type, with every secret replaced by
+/// `"<redacted>"`. Used for output, logs and journals; hosts use
+/// [`to_json_host`].
 pub fn to_json(v: &Value, ty: &Ty, p: &Program) -> J {
+    json_of(v, ty, p, false)
+}
+
+/// JSON of an extern argument as the host receives it: secrets in clear.
+/// Only host adapters call this, for parameters the program declared
+/// `Secret<T>`.
+pub fn to_json_host(v: &Value, ty: &Ty, p: &Program) -> J {
+    json_of(v, ty, p, true)
+}
+
+/// True when a secret occurs anywhere inside `v`.
+pub fn has_secret(v: &Value) -> bool {
+    let mut todo = vec![v];
+    while let Some(x) = todo.pop() {
+        match x {
+            Value::Secret(_) => return true,
+            Value::List(xs) => todo.extend(xs.iter()),
+            Value::Tuple(xs) | Value::Record(xs) => todo.extend(xs.iter()),
+            Value::Map(m) => todo.extend(m.values()),
+            Value::Variant(_, Some(p)) => todo.push(p),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn json_of(v: &Value, ty: &Ty, p: &Program, reveal: bool) -> J {
+    let to_json = |v: &Value, ty: &Ty, p: &Program| json_of(v, ty, p, reveal);
     match (v, ty) {
+        (Value::Secret(s), Ty::Secret(_)) if reveal => s.expose_json(),
+        (Value::Secret(_), _) => json!(REDACTED),
         (Value::Unit, _) => J::Null,
         (Value::Int(n), _) | (Value::Dur(n), _) => json!(n),
         (Value::Bool(b), _) => json!(b),
@@ -203,7 +279,8 @@ pub fn to_json(v: &Value, ty: &Ty, p: &Program) -> J {
 }
 
 pub fn from_json(j: &J, ty: &Ty, p: &Program) -> Result<Value, String> {
-    let bad = || format!("JSON {} does not match type {}", short(j), ty);
+    // Never quote JSON that may carry a secret's plaintext.
+    let bad = || if ty.contains_secret() { format!("JSON value does not match type {ty}") } else { format!("JSON {} does not match type {}", short(j), ty) };
     Ok(match ty {
         Ty::Unit => Value::Unit,
         Ty::Int => Value::Int(j.as_i64().ok_or_else(bad)?),
@@ -245,6 +322,12 @@ pub fn from_json(j: &J, ty: &Ty, p: &Program) -> Result<Value, String> {
             } else {
                 return Err(bad());
             }
+        }
+        Ty::Secret(t) => {
+            // Check the shape now so a malformed secret fails at the boundary;
+            // the decoded value is dropped, only the opaque JSON is kept.
+            from_json(j, t, p).map_err(|_| format!("secret value does not match type {ty}"))?;
+            Value::Secret(Rc::new(SecretBox::new(j)))
         }
         Ty::Enum(n) => {
             let e = p.enum_def(n).ok_or_else(bad)?;

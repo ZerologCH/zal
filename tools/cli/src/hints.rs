@@ -8,7 +8,7 @@ const BUILTINS: &[&str] = &[
     "len", "push", "get", "set", "remove", "range", "map_new", "map_with_capacity", "map_get", "map_set", "map_has", "map_keys", "str", "print", "join", "await_any", "cancel", "sleep",
     "json_str", "json_get_str", "now_ms",
 ];
-const BUILTIN_TYPES: &[&str] = &["Int", "Bool", "Str", "Unit", "Dur", "List", "Map", "Option", "Result", "Task"];
+const BUILTIN_TYPES: &[&str] = &["Int", "Bool", "Str", "Unit", "Dur", "List", "Map", "Option", "Result", "Task", "Secret"];
 
 pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     let m = d.msg.as_str();
@@ -155,8 +155,32 @@ pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     if m.starts_with("checkpoint name `") {
         return Some("use a short step name such as \"build\", \"deploy-eu\" or \"notify.slack\"".into());
     }
+    if m.starts_with("checkpoint `") && m.contains("cannot return a secret") {
+        return Some("return only plain data from the checkpoint (e.g. an id or `()`); call the `extern secret` again where the secret is needed".into());
+    }
     if m.starts_with("checkpoint `") && (m.contains("cannot return a task") || m.contains("cannot return `")) {
         return Some("await the task inside the checkpoint and return its plain result".into());
+    }
+    if m.starts_with("`+` cannot use a secret") {
+        return Some("do not build strings from secrets; declare the tool parameter as `Secret<Str>` and let the tool combine it (e.g. `call_api(key, body)`)".into());
+    }
+    if m.contains("cannot compare secrets") {
+        return Some("secrets cannot be compared in ZAL; let a tool with a `Secret<T>` parameter validate it".into());
+    }
+    if m.contains("would reveal a secret") {
+        return Some("remove the conversion; secrets cannot be printed, logged or turned into text — pass them only to parameters declared `Secret<T>`".into());
+    }
+    if m.contains("a secret can only be passed to a parameter declared `Secret<T>`") {
+        return Some("declare that parameter as `Secret<Str>` (in the extern or task signature) if it really needs the secret".into());
+    }
+    if m.contains("must return `Secret<T>`") {
+        return Some(format!("declare it as `extern secret {} (...) -> Secret<Str>`", q0.trim_start_matches("extern secret ")));
+    }
+    if m.contains("cannot take a secret") || m.contains("cannot return a secret") {
+        return Some("fetch the secret inside the workflow with `extern secret <name>() -> Secret<Str>` and `requires secret.<name>`".into());
+    }
+    if m.contains("cannot hold a secret") || m.contains("cannot carry a secret") {
+        return Some("keep the secret in its own `Secret<T>` variable or parameter instead of a record field or enum payload".into());
     }
     None
 }
@@ -548,6 +572,17 @@ mod tests {
         let (m, h) = hint_for(src);
         assert!(m.contains("call of `deploy` in durable `w` is not replay-safe"), "{m}");
         assert!(h.unwrap().contains("checkpoint \"<step>\" { deploy(...) }"));
+    }
+
+    #[test]
+    fn secret_leak_hints() {
+        let base = "module t\nextern secret api_key() -> Secret<Str>\n";
+        let (m, h) = hint_for(&format!("{base}task t() -> Str requires secret.api_key {{ str(api_key()) }}\n"));
+        assert!(m.contains("`str` would reveal a secret"), "{m}");
+        assert!(h.unwrap().contains("Secret<T>"));
+        let (m, h) = hint_for(&format!("{base}task t() -> Str requires secret.api_key {{ \"Bearer \" + api_key() }}\n"));
+        assert!(m.starts_with("`+` cannot use a secret"), "{m}");
+        assert!(h.unwrap().contains("call_api(key, body)"));
     }
 
     #[test]

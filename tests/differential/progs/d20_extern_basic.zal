@@ -22,7 +22,6 @@ extern tool res_err_int() -> Result<Int, Int>
 extern tool bool_out() -> Bool
 extern net fetch(url: Str) -> Str
 extern file read_f(p: Str) -> Str
-extern secret get_secret(n: Str) -> Str
 extern worker run_w(x: Int) -> Int
 extern deploy push_d(x: Str) -> Result<Str, Str>
 
@@ -52,7 +51,6 @@ task t_res_err_int() -> Result<Int, Int> requires tool.res_err_int { res_err_int
 task t_bool() -> Bool requires tool.bool_out { bool_out() }
 task t_net() -> Str requires net.fetch { fetch("http://x/") }
 task t_file() -> Str requires file.read_f { read_f("/etc/x") }
-task t_secret() -> Str requires secret.get_secret { get_secret("k") }
 task t_worker() -> Int requires worker.run_w { run_w(7) }
 task t_deploy() -> Result<Str, Str> requires deploy.push_d { push_d("prod") }
 task t_sequence(n: Int) -> Int requires tool.echo_i {

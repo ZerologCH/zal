@@ -203,6 +203,7 @@ fn run_with<H: Host, B: Broker>(prog: &Program, o: &Opts, host: H, broker: B) ->
         Some((id, dir)) => format!("{e}\n(durable run `{id}`: completed checkpoints are in {}; run the same command again to resume)", dir.join(format!("{id}.jsonl")).display()),
         None => e.to_string(),
     })?;
+    // `to_json` redacts secrets; the checker already keeps them out of results.
     println!("{}", serde_json::to_string_pretty(&to_json(&v, &ret, prog)).unwrap());
     Ok(())
 }

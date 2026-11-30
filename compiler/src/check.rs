@@ -101,6 +101,8 @@ pub struct Compiler {
     ckpts: Vec<(u32, String, u32, String)>,
 }
 
+/// Builtins that turn their argument into text a log, trace or tool could see.
+const TEXT_SINKS: &[&str] = &["str", "print", "json_str", "json_get_str"];
 
 fn effect_allowed(declared: &[String], eff: &str) -> bool {
     declared.iter().any(|d| {
@@ -207,6 +209,7 @@ fn close(subst: &[Option<Ty>], t: &Ty) -> Ty {
         Ty::Map(a) => Ty::Map(Box::new(close(subst, a))),
         Ty::Option(a) => Ty::Option(Box::new(close(subst, a))),
         Ty::Task(a) => Ty::Task(Box::new(close(subst, a))),
+        Ty::Secret(a) => Ty::Secret(Box::new(close(subst, a))),
         Ty::Result(a, b) => Ty::Result(Box::new(close(subst, a)), Box::new(close(subst, b))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| close(subst, t)).collect()),
         t => t.clone(),
@@ -339,14 +342,22 @@ impl Compiler {
                             if fs.iter().any(|(n, _)| n == f) {
                                 return self.err(*line, format!("field `{f}` repeated in `{name}`"));
                             }
-                            fs.push((f.clone(), self.texpr(te)?));
+                            let t = self.texpr(te)?;
+                            if t.contains_secret() {
+                                return self.err(*line, format!("field `{f}` of `{name}` cannot hold a secret: records can be printed and journaled; pass the `{t}` as its own parameter"));
+                            }
+                            fs.push((f.clone(), t));
                         }
                         self.records.insert(name.clone(), fs);
                     }
-                    Item::Enum { name, variants, .. } => {
+                    Item::Enum { name, variants, line } => {
                         let mut vs = Vec::new();
                         for (v, te) in variants {
-                            vs.push((v.clone(), te.as_ref().map(|t| self.texpr(t)).transpose()?));
+                            let t = te.as_ref().map(|t| self.texpr(t)).transpose()?;
+                            if t.as_ref().is_some_and(Ty::contains_secret) {
+                                return self.err(*line, format!("variant `{name}.{v}` cannot carry a secret: enum values can be printed and journaled"));
+                            }
+                            vs.push((v.clone(), t));
                         }
                         self.enums.insert(name.clone(), vs);
                     }
@@ -356,6 +367,9 @@ impl Compiler {
                         }
                         let ps: Vec<(String, Ty)> = params.iter().map(|(n, t)| Ok((n.clone(), self.texpr(t)?))).collect::<CResult<_>>()?;
                         let ret = self.texpr(ret)?;
+                        if kind == "secret" && !ret.contains_secret() {
+                            return self.err(*line, format!("`extern secret {name}` must return `Secret<T>` (or an Option/Result of it), not `{ret}`, so the value stays opaque"));
+                        }
                         let effect = format!("{kind}.{name}");
                         let idx = self.extern_out.len() as u32;
                         self.externs.insert(name.clone(), ExternSig { idx, params: ps.iter().map(|p| p.1.clone()).collect(), ret: ret.clone(), effect: effect.clone(), readonly: *readonly });
@@ -372,6 +386,14 @@ impl Compiler {
                         }
                         if f.kind != FuncKind::Workflow && !f.budget.is_empty() {
                             return self.err(f.line, "only a `workflow` can declare a budget");
+                        }
+                        if f.kind == FuncKind::Workflow {
+                            if let Some((p, t)) = f.params.iter().zip(&params).find(|(_, t)| t.contains_secret()).map(|((n, _), t)| (n, t)) {
+                                return self.err(f.line, format!("workflow `{}` cannot take a secret (`{p}: {t}`): secrets enter a run only through `extern secret` and the broker", f.name));
+                            }
+                            if ret.contains_secret() {
+                                return self.err(f.line, format!("workflow `{}` cannot return a secret (`{ret}`): a workflow's result leaves the run in clear", f.name));
+                            }
                         }
                         for r in &f.requires {
                             let kind = r.split('.').next().unwrap_or("");
@@ -413,6 +435,14 @@ impl Compiler {
                     "Map" => { arity(1)?; Ty::Map(a(0)?) }
                     "Option" => { arity(1)?; Ty::Option(a(0)?) }
                     "Task" => { arity(1)?; Ty::Task(a(0)?) }
+                    "Secret" => {
+                        arity(1)?;
+                        let inner = a(0)?;
+                        if inner.contains_secret() || inner.contains_task() {
+                            return self.err(*line, format!("`Secret<{inner}>`: a secret cannot hold another secret or a task"));
+                        }
+                        Ty::Secret(inner)
+                    }
                     "Result" => { arity(2)?; Ty::Result(a(0)?, a(1)?) }
                     _ if self.records.contains_key(n) => { arity(0)?; Ty::Record(n.clone()) }
                     _ if self.enums.contains_key(n) => { arity(0)?; Ty::Enum(n.clone()) }
@@ -439,6 +469,7 @@ impl Compiler {
             Ty::Map(a) => Ty::Map(Box::new(self.prune(a))),
             Ty::Option(a) => Ty::Option(Box::new(self.prune(a))),
             Ty::Task(a) => Ty::Task(Box::new(self.prune(a))),
+            Ty::Secret(a) => Ty::Secret(Box::new(self.prune(a))),
             Ty::Result(a, b) => Ty::Result(Box::new(self.prune(a)), Box::new(self.prune(b))),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.prune(t)).collect()),
             t => t.clone(),
@@ -448,7 +479,7 @@ impl Compiler {
     fn occurs(&self, v: u32, t: &Ty) -> bool {
         match self.prune(t) {
             Ty::Var(w) => v == w,
-            Ty::List(a) | Ty::Map(a) | Ty::Option(a) | Ty::Task(a) => self.occurs(v, &a),
+            Ty::List(a) | Ty::Map(a) | Ty::Option(a) | Ty::Task(a) | Ty::Secret(a) => self.occurs(v, &a),
             Ty::Result(a, b) => self.occurs(v, &a) || self.occurs(v, &b),
             Ty::Tuple(ts) => ts.iter().any(|t| self.occurs(v, t)),
             _ => false,
@@ -467,7 +498,7 @@ impl Compiler {
                 self.subst[*x as usize] = Some(t.clone());
                 true
             }
-            (Ty::List(x), Ty::List(y)) | (Ty::Map(x), Ty::Map(y)) | (Ty::Option(x), Ty::Option(y)) | (Ty::Task(x), Ty::Task(y)) => {
+            (Ty::List(x), Ty::List(y)) | (Ty::Map(x), Ty::Map(y)) | (Ty::Option(x), Ty::Option(y)) | (Ty::Task(x), Ty::Task(y)) | (Ty::Secret(x), Ty::Secret(y)) => {
                 return self.unify(x, y, line, what);
             }
             (Ty::Result(a1, b1), Ty::Result(a2, b2)) => {
@@ -590,7 +621,7 @@ impl Compiler {
                 Ty::Record(_) => 8,
                 Ty::Option(_) | Ty::Result(..) | Ty::Enum(_) => 9,
                 Ty::Task(_) => 10,
-                Ty::Var(_) | Ty::Never => return None,
+                Ty::Var(_) | Ty::Never | Ty::Secret(_) => return None,
             })
         }
         let enc = |t: &Ty| -> u16 {
@@ -1411,6 +1442,9 @@ impl Compiler {
         }
         let (fidx, caps, t) = self.lift(LiftBody::Block(body), line)?;
         let rt = self.prune(&t);
+        if rt.contains_secret() {
+            return self.err(line, format!("checkpoint `{name}` cannot return a secret (`{rt}`): journals are stored in clear; fetch the secret again after the checkpoint"));
+        }
         if rt.contains_task() {
             return self.err(line, format!("checkpoint `{name}` cannot return a task handle (`{rt}`); await it inside the checkpoint"));
         }
@@ -1500,13 +1534,24 @@ impl Compiler {
         for (f, file, line, name) in &self.ckpts {
             let Some(Some(func)) = self.out.get(*f as usize) else { continue };
             let t = close(&self.subst, &func.ret);
-            if t.contains_task() {
-                out.push(Diag { file: file.clone(), line: *line, col: 0, msg: format!("checkpoint `{name}` cannot return `{t}`: journals hold plain data, never task handles") });
+            if t.contains_secret() || t.contains_task() {
+                out.push(Diag { file: file.clone(), line: *line, col: 0, msg: format!("checkpoint `{name}` cannot return `{t}`: journals hold plain data, never secrets or task handles") });
             }
         }
         out
     }
 
+    /// `+`, comparisons and the like on a secret would reveal it.
+    fn no_secret_operand(&self, op: BinOp, t: &Ty, line: u32) -> CResult<()> {
+        let t = self.prune(t);
+        if !t.contains_secret() {
+            return Ok(());
+        }
+        match op {
+            BinOp::Add => self.err(line, format!("`+` cannot use a secret (`{t}`): concatenation would reveal it; pass the secret to a tool parameter declared `Secret<T>`")),
+            _ => self.err(line, format!("operator {op:?} cannot compare secrets (`{t}`): the result would leak information about the secret")),
+        }
+    }
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, line: u32) -> CResult<Ty> {
         if matches!(op, BinOp::And | BinOp::Or) {
@@ -1531,9 +1576,11 @@ impl Compiler {
             flatten_add(r, &mut parts);
             if parts.len() > 2 {
                 let first = self.expr(parts[0])?;
+                self.no_secret_operand(op, &first, line)?;
                 if self.prune(&first) == Ty::Str {
                     for p in &parts[1..] {
                         let t = self.expr(p)?;
+                        self.no_secret_operand(op, &t, line)?;
                         self.unify(&Ty::Str, &t, line, "string concatenation")?;
                     }
                     self.emit(Op::ConcatN(parts.len() as u16), line);
@@ -1543,6 +1590,7 @@ impl Compiler {
                 let mut acc = first;
                 for p in &parts[1..] {
                     let t = self.expr(p)?;
+                    self.no_secret_operand(op, &t, line)?;
                     self.unify(&acc, &t, line, "operands")?;
                     let pt = self.prune(&acc);
                     if !matches!(pt, Ty::Int | Ty::Dur) {
@@ -1555,7 +1603,9 @@ impl Compiler {
             }
         }
         let lt = self.expr(l)?;
+        self.no_secret_operand(op, &lt, line)?;
         let rt = self.expr(r)?;
+        self.no_secret_operand(op, &rt, line)?;
         self.unify(&lt, &rt, line, "operands")?;
         let t = self.prune(&lt);
         let (code, ok, res) = match op {
@@ -1655,9 +1705,26 @@ impl Compiler {
         }
         for (i, (p, a)) in params.iter().zip(args).enumerate() {
             let t = self.expr(a)?;
+            let (pt, at) = (self.prune(p), self.prune(&t));
+            if at.contains_secret() && !pt.contains_secret() && (TEXT_SINKS.contains(&name) || !self.has_var(&pt)) {
+                if TEXT_SINKS.contains(&name) {
+                    return self.err(a.line, format!("`{name}` would reveal a secret (`{at}`): secret values cannot be turned into text, printed or logged"));
+                }
+                return self.err(a.line, format!("argument {} of `{name}` expects `{pt}`, found `{at}`: a secret can only be passed to a parameter declared `Secret<T>`", i + 1));
+            }
             self.unify(p, &t, a.line, &format!("argument {} of `{name}`", i + 1))?;
         }
         Ok(())
+    }
+
+    fn has_var(&self, t: &Ty) -> bool {
+        match self.prune(t) {
+            Ty::Var(_) => true,
+            Ty::List(a) | Ty::Map(a) | Ty::Option(a) | Ty::Task(a) | Ty::Secret(a) => self.has_var(&a),
+            Ty::Result(a, b) => self.has_var(&a) || self.has_var(&b),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.has_var(t)),
+            _ => false,
+        }
     }
 
     fn builtin(&mut self, name: &str, args: &[Expr], line: u32) -> CResult<Ty> {
@@ -1704,6 +1771,11 @@ impl Compiler {
         let params: Vec<Ty> = params.iter().map(inst).collect();
         let ret = inst(&ret);
         self.args_against(name, &params, args, line)?;
+        if TEXT_SINKS.contains(&name) {
+            if let Some(t) = params.iter().map(|p| self.prune(p)).find(Ty::contains_secret) {
+                return self.err(line, format!("`{name}` would reveal a secret (`{t}`): secret values cannot be turned into text, printed or logged"));
+            }
+        }
         match b {
             Builtin::NowMs => self.hazard(line, "`now_ms()`", "it returns a different value"),
             Builtin::Sleep => self.hazard(line, "`sleep`", "it would wait again"),
@@ -1996,6 +2068,7 @@ fn instantiate(t: &Ty, fresh: &[Ty]) -> Ty {
         Ty::Map(a) => Ty::Map(Box::new(instantiate(a, fresh))),
         Ty::Option(a) => Ty::Option(Box::new(instantiate(a, fresh))),
         Ty::Task(a) => Ty::Task(Box::new(instantiate(a, fresh))),
+        Ty::Secret(a) => Ty::Secret(Box::new(instantiate(a, fresh))),
         Ty::Result(a, b) => Ty::Result(Box::new(instantiate(a, fresh)), Box::new(instantiate(b, fresh))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| instantiate(t, fresh)).collect()),
         t => t.clone(),

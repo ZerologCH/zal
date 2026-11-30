@@ -4,9 +4,9 @@
 //! bytecode per function plus the static facts (effects, extern signatures,
 //! budgets) the host needs to authorize a run *before* executing anything.
 //!
-//! IR v2 is IR v1 plus `checkpoint` (`CkptEnter`/`CkptLeave`). The compiler
-//! writes `ir_version: 1` for every program that uses no IR v2 feature, so IR
-//! files of 0.1 programs stay byte-for-byte v1.
+//! IR v2 is IR v1 plus `checkpoint` (`CkptEnter`/`CkptLeave`) and the opaque
+//! `Secret<T>` type. The compiler writes `ir_version: 1` for every program
+//! that uses neither, so IR files of 0.1 programs stay byte-for-byte v1.
 
 #![forbid(unsafe_code)]
 
@@ -45,17 +45,31 @@ pub enum Ty {
     Record(String),
     /// Nominal enum, resolved through `Program::enums`.
     Enum(String),
+    /// Opaque secret (IR v2): never printed, compared, concatenated or journaled.
+    Secret(Box<Ty>),
     Var(u32),
     /// Bottom type of `return`, traps and diverging blocks.
     Never,
 }
 
 impl Ty {
+    /// True when a `Secret` occurs anywhere in this type (records and enums
+    /// cannot hold secrets, so the structural walk is complete).
+    pub fn contains_secret(&self) -> bool {
+        match self {
+            Ty::Secret(_) => true,
+            Ty::List(t) | Ty::Map(t) | Ty::Option(t) | Ty::Task(t) => t.contains_secret(),
+            Ty::Result(a, b) => a.contains_secret() || b.contains_secret(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::contains_secret),
+            _ => false,
+        }
+    }
+
     /// True when a `Task` handle occurs anywhere in this type.
     pub fn contains_task(&self) -> bool {
         match self {
             Ty::Task(_) => true,
-            Ty::List(t) | Ty::Map(t) | Ty::Option(t) => t.contains_task(),
+            Ty::List(t) | Ty::Map(t) | Ty::Option(t) | Ty::Secret(t) => t.contains_task(),
             Ty::Result(a, b) => a.contains_task() || b.contains_task(),
             Ty::Tuple(ts) => ts.iter().any(Ty::contains_task),
             _ => false,
@@ -87,6 +101,7 @@ impl std::fmt::Display for Ty {
             }
             Ty::Task(t) => write!(f, "Task<{t}>"),
             Ty::Record(n) | Ty::Enum(n) => write!(f, "{n}"),
+            Ty::Secret(t) => write!(f, "Secret<{t}>"),
             Ty::Var(v) => write!(f, "?{v}"),
             Ty::Never => write!(f, "Never"),
         }
@@ -365,10 +380,19 @@ impl Program {
     /// The first IR v2 feature this program uses, if any: what a v1-only
     /// consumer (the frozen x64 backend, an 0.1 VM) cannot run.
     pub fn v2_feature(&self) -> Option<&'static str> {
+        let secret = |t: &Ty| t.contains_secret();
         for f in &self.functions {
             if f.code.iter().any(|o| matches!(o, Op::CkptEnter(_) | Op::CkptLeave(_))) {
                 return Some("checkpoint");
             }
+            if secret(&f.ret) || f.params.iter().any(|(_, t)| secret(t)) {
+                return Some("Secret<T>");
+            }
+        }
+        let rec = self.records.iter().any(|r| r.fields.iter().any(|(_, t)| secret(t)));
+        let en = self.enums.iter().any(|e| e.variants.iter().any(|(_, t)| t.as_ref().is_some_and(secret)));
+        if rec || en || self.externs.iter().any(|x| secret(&x.ret) || x.params.iter().any(|(_, t)| secret(t))) {
+            return Some("Secret<T>");
         }
         None
     }
@@ -400,6 +424,13 @@ impl Program {
         }
         if let Some(feat) = self.v2_feature().filter(|_| self.ir_version < 2) {
             return Err(format!("IR verify: `{feat}` needs ir_version 2, program says {}", self.ir_version));
+        }
+        // A secret extern hands out a secret: its result must stay opaque
+        // (rule of IR v2; IR v1 files written by 0.1 keep loading).
+        for x in self.externs.iter().filter(|x| self.ir_version >= 2 && x.effect.starts_with("secret.")) {
+            if !x.ret.contains_secret() {
+                return Err(format!("IR verify: secret extern `{}` must return Secret<T>, not `{}`", x.name, x.ret));
+            }
         }
         for x in &self.externs {
             let ok = x.effect.split_once('.').is_some_and(|(k, n)| KINDS.contains(&k) && n == x.name);
@@ -505,8 +536,8 @@ impl Program {
                     Op::AwaitTimeout => (2, 1),
                     Op::CkptEnter(g) | Op::CkptLeave(g) => {
                         let body = self.functions.get(g as usize).ok_or_else(|| err(pc, format!("checkpoint body {g} out of range")))?;
-                        // Journaled values must be data: no task handles.
-                        if body.ret.contains_task() {
+                        // Journaled values must be data: no secrets, no task handles.
+                        if body.ret.contains_secret() || body.ret.contains_task() {
                             return Err(err(pc, format!("checkpoint body returns `{}`, which cannot be journaled", body.ret)));
                         }
                         if matches!(op, Op::CkptEnter(_)) { (1, 2) } else { (2, 1) }
