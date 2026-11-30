@@ -128,4 +128,6 @@ pub enum ExprKind {
     Retry { attempts: Box<Expr>, backoff: Option<Box<Expr>>, body: Block },
     Spawn(Box<Expr>),
     Await(Box<Expr>),
+    /// `checkpoint "name" { body }`: durable step (SPEC §11).
+    Checkpoint { name: String, body: Block },
 }

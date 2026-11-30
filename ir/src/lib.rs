@@ -1,14 +1,21 @@
-//! ZAL IR v1: the versioned, source-independent execution format.
+//! ZAL IR: the versioned, source-independent execution format.
 //!
 //! A `Program` is what `zal build` writes and what the VM loads. It carries
 //! bytecode per function plus the static facts (effects, extern signatures,
 //! budgets) the host needs to authorize a run *before* executing anything.
+//!
+//! IR v2 is IR v1 plus `checkpoint` (`CkptEnter`/`CkptLeave`). The compiler
+//! writes `ir_version: 1` for every program that uses no IR v2 feature, so IR
+//! files of 0.1 programs stay byte-for-byte v1.
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 
-pub const IR_VERSION: u32 = 1;
+/// Newest IR version this crate reads and writes.
+pub const IR_VERSION: u32 = 2;
+/// Oldest IR version still accepted.
+pub const IR_VERSION_MIN: u32 = 1;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Const {
@@ -41,6 +48,19 @@ pub enum Ty {
     Var(u32),
     /// Bottom type of `return`, traps and diverging blocks.
     Never,
+}
+
+impl Ty {
+    /// True when a `Task` handle occurs anywhere in this type.
+    pub fn contains_task(&self) -> bool {
+        match self {
+            Ty::Task(_) => true,
+            Ty::List(t) | Ty::Map(t) | Ty::Option(t) => t.contains_task(),
+            Ty::Result(a, b) => a.contains_task() || b.contains_task(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::contains_task),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for Ty {
@@ -205,6 +225,16 @@ pub enum Op {
     AwaitTimeout,
     /// Pop a Str and abort the whole run with it.
     Trap,
+    // IR v2: durable execution (SPEC §11).
+    /// Pop the checkpoint name (Str). `fn` is the lifted body; its return
+    /// type is the journaled type. Journal hit: push the replayed value and
+    /// `true`. Miss: push the step key (Str, or Unit when the run has no
+    /// journal) and `false`. Always followed by `JumpIfTrue` over the body
+    /// call and `CkptLeave`.
+    CkptEnter(u32),
+    /// Pop the body's result and the step key, journal the result under the
+    /// key, push the result.
+    CkptLeave(u32),
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,13 +353,29 @@ impl Program {
 
     pub fn from_json(s: &str) -> Result<Program, String> {
         let p: Program = serde_json::from_str(s).map_err(|e| format!("invalid IR: {e}"))?;
-        if p.ir_version != IR_VERSION {
+        if !(IR_VERSION_MIN..=IR_VERSION).contains(&p.ir_version) {
             return Err(format!(
-                "IR version {} not supported (this VM runs {})",
-                p.ir_version, IR_VERSION
+                "IR version {} not supported (this VM runs {}..={})",
+                p.ir_version, IR_VERSION_MIN, IR_VERSION
             ));
         }
         Ok(p)
+    }
+
+    /// The first IR v2 feature this program uses, if any: what a v1-only
+    /// consumer (the frozen x64 backend, an 0.1 VM) cannot run.
+    pub fn v2_feature(&self) -> Option<&'static str> {
+        for f in &self.functions {
+            if f.code.iter().any(|o| matches!(o, Op::CkptEnter(_) | Op::CkptLeave(_))) {
+                return Some("checkpoint");
+            }
+        }
+        None
+    }
+
+    /// The version a program needs: 1 unless it uses an IR v2 feature.
+    pub fn required_version(&self) -> u32 {
+        if self.v2_feature().is_some() { 2 } else { 1 }
     }
 
     /// Verify every function's bytecode and return its maximum operand-stack
@@ -349,6 +395,12 @@ impl Program {
         // effect, so the effect must be bound to the name: `<kind>.<name>`.
         // Otherwise a crafted IR file could call `deploy` under `tool.read`.
         const KINDS: &[&str] = &["tool", "net", "file", "secret", "worker", "deploy"];
+        if !(IR_VERSION_MIN..=IR_VERSION).contains(&self.ir_version) {
+            return Err(format!("IR verify: unsupported ir_version {}", self.ir_version));
+        }
+        if let Some(feat) = self.v2_feature().filter(|_| self.ir_version < 2) {
+            return Err(format!("IR verify: `{feat}` needs ir_version 2, program says {}", self.ir_version));
+        }
         for x in &self.externs {
             let ok = x.effect.split_once('.').is_some_and(|(k, n)| KINDS.contains(&k) && n == x.name);
             if !ok {
@@ -451,6 +503,14 @@ impl Program {
                     Op::MakeTuple(k) | Op::MakeRecord(k) | Op::MakeList(k) | Op::AwaitAll(k) | Op::Race(k) | Op::ConcatN(k) => (k as u32, 1),
                     Op::MakeVariant(_, has) => (has as u32, 1),
                     Op::AwaitTimeout => (2, 1),
+                    Op::CkptEnter(g) | Op::CkptLeave(g) => {
+                        let body = self.functions.get(g as usize).ok_or_else(|| err(pc, format!("checkpoint body {g} out of range")))?;
+                        // Journaled values must be data: no task handles.
+                        if body.ret.contains_task() {
+                            return Err(err(pc, format!("checkpoint body returns `{}`, which cannot be journaled", body.ret)));
+                        }
+                        if matches!(op, Op::CkptEnter(_)) { (1, 2) } else { (2, 1) }
+                    }
                     Op::Ret | Op::Trap => (1, 0),
                     Op::JumpIfNotTag(_, _) => (1, 0),
                     Op::SplitTuple(k) => (1, k as u32),
@@ -516,6 +576,7 @@ impl Program {
                         format!("  ; {}", self.functions[*t as usize].name)
                     }
                     Op::Extern(t, _) => format!("  ; {}", self.externs[*t as usize].name),
+                    Op::CkptEnter(t) | Op::CkptLeave(t) => format!("  ; body {}", self.functions[*t as usize].name),
                     _ => String::new(),
                 };
                 s += &format!("  {pc:4}  {:?}{extra}\n", op);

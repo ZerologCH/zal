@@ -15,7 +15,7 @@ static ALLOC: zal_vm::alloc::ZalAlloc = zal_vm::alloc::ZalAlloc;
 use zal_ir::{FnKind, Program};
 use zal_vm::host::{JsonlHost, MockHost, PolicyBroker};
 use zal_vm::value::{from_json, to_json};
-use zal_vm::{Broker, Host, Vm};
+use zal_vm::{Broker, FileJournalStore, Host, Vm};
 
 const USAGE: &str = "zal 0.1 — ZeroLog Agent Language (stage-0)
 
@@ -29,6 +29,8 @@ usage:
   zal run   <file.zal|file.zir.json> --entry <name> [--args '<json array>' | --args-file f.json]
             [--mock mock.json | --host '<command>'] [--policy policy.json] [--stats]
             [--backend vm|cranelift|x64]   (default vm; others compile to machine code first)
+            [--run-id <id> --journal <dir>] durable run: journal checkpoints in <dir>/<id>.jsonl;
+                                           the same command again resumes after the last checkpoint
   zal test  <file.zal> [--mock mock.json]    run `test` blocks (grants each test its `requires`)
   zal native <file.zal> [-o dir]             compile to a native binary (AOT) with a bench harness
   zal bench <file.zal> --entry <name> --args-file <json> --mock m.json --policy p.json
@@ -57,6 +59,8 @@ struct Opts {
     write: bool,
     json: bool,
     backend: Option<String>,
+    run_id: Option<String>,
+    journal: Option<PathBuf>,
 }
 
 fn parse_opts() -> Result<Opts, String> {
@@ -66,10 +70,10 @@ fn parse_opts() -> Result<Opts, String> {
         return Err(USAGE.into());
     }
     if cmd == "version" || cmd == "--version" {
-        println!("zal 0.1.0 (IR v{})", zal_ir::IR_VERSION);
+        println!("zal {} (IR v{}..v{})", env!("CARGO_PKG_VERSION"), zal_ir::IR_VERSION_MIN, zal_ir::IR_VERSION);
         std::process::exit(0);
     }
-    let mut o = Opts { cmd, file: PathBuf::new(), entry: None, args: None, mock: None, host: None, policy: None, out: None, roots: vec![], stats: false, args_file: None, iters: 30, warmup: 5, label: None, check: false, write: false, json: false, backend: None };
+    let mut o = Opts { cmd, file: PathBuf::new(), entry: None, args: None, mock: None, host: None, policy: None, out: None, roots: vec![], stats: false, args_file: None, iters: 30, warmup: 5, label: None, check: false, write: false, json: false, backend: None, run_id: None, journal: None };
     let mut file = None;
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or(format!("{a} needs a value"));
@@ -90,6 +94,8 @@ fn parse_opts() -> Result<Opts, String> {
             "--write" => o.write = true,
             "--json" => o.json = true,
             "--backend" => o.backend = Some(val()?),
+            "--run-id" => o.run_id = Some(val()?),
+            "--journal" => o.journal = Some(val()?.into()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
             s => file = Some(PathBuf::from(s)),
         }
@@ -140,6 +146,14 @@ fn run_with<H: Host, B: Broker>(prog: &Program, o: &Opts, host: H, broker: B) ->
     if let Some(m) = &jit {
         vm.set_native(m.table());
     }
+    let durable = match (&o.run_id, &o.journal) {
+        (Some(id), Some(dir)) => {
+            vm.set_journal(id, Box::new(FileJournalStore::open(dir)?))?;
+            Some((id.clone(), dir.clone()))
+        }
+        (None, None) => None,
+        _ => return Err("--run-id and --journal <dir> go together".into()),
+    };
     vm.echo_print = true;
     if std::env::var("ZAL_PROFILE").is_ok() {
         vm.profile = Some(Default::default());
@@ -157,6 +171,9 @@ fn run_with<H: Host, B: Broker>(prog: &Program, o: &Opts, host: H, broker: B) ->
             vm.stats.max_inflight,
             vm.stats.deferred
         );
+        if durable.is_some() {
+            eprintln!("journal: {} checkpoint(s) replayed, {} journaled", vm.stats.replayed, vm.stats.journaled);
+        }
     }
     if let Some(p) = &vm.profile {
         let mut pairs: Vec<_> = p.iter().filter(|((f, _), _)| *f == u32::MAX).collect();
@@ -182,7 +199,10 @@ fn run_with<H: Host, B: Broker>(prog: &Program, o: &Opts, host: H, broker: B) ->
             eprintln!("  {:>10}  {:<12} {}", n, k, prog.functions[*f as usize].name);
         }
     }
-    let v = r.map_err(|e| e.to_string())?;
+    let v = r.map_err(|e| match &durable {
+        Some((id, dir)) => format!("{e}\n(durable run `{id}`: completed checkpoints are in {}; run the same command again to resume)", dir.join(format!("{id}.jsonl")).display()),
+        None => e.to_string(),
+    })?;
     println!("{}", serde_json::to_string_pretty(&to_json(&v, &ret, prog)).unwrap());
     Ok(())
 }

@@ -4,6 +4,11 @@
 //!
 //! The runtime ABI types come from `zal_vm::native` (stream R); this crate
 //! only generates code and owns the executable memory.
+//!
+//! Status: optional and frozen at ZAL 0.1 (IR v1). The VM and the Cranelift
+//! backend are the primary backends; programs that use an IR v2 feature
+//! (ZAL 0.2 and later) are refused here with a clear error instead of being
+//! compiled.
 
 pub mod codegen;
 pub mod v2;
@@ -46,6 +51,7 @@ impl RtFns {
 /// returned table maps function index to its body. The `ExecMem` pages are
 /// moved into the module's `keep` box so they outlive the table.
 pub fn jit_program(prog: &Program, rt: &RtFns) -> Result<JitModule, String> {
+    frozen(prog)?;
     // Code generation relies on the verifier's proof (targets, locals, depth).
     prog.verify()?;
     let mut mem: Vec<ExecMem> = Vec::with_capacity(prog.functions.len());
@@ -66,6 +72,7 @@ pub fn jit_program(prog: &Program, rt: &RtFns) -> Result<JitModule, String> {
 /// IR as `zal_ir` / `zal_ir_len` (RFC §5). Calls to the runtime stay as
 /// `R_X86_64_PLT32` relocations against `zal_rt_*`.
 pub fn aot_object(prog: &Program) -> Result<Vec<u8>, String> {
+    frozen(prog)?;
     prog.verify()?;
     let mut o = ObjectWriter::new();
     for (i, f) in prog.functions.iter().enumerate() {
@@ -103,6 +110,17 @@ pub fn aot_object(prog: &Program) -> Result<Vec<u8>, String> {
     o.rodata.extend_from_slice(json.as_bytes());
     o.define("zal_ir", Section::Rodata, ir_at, json.len() as u64, SymKind::Object, true);
     Ok(o.finish())
+}
+
+/// The x64 backend only runs the ZAL 0.1 instruction set (IR v1).
+pub fn frozen(prog: &Program) -> Result<(), String> {
+    match prog.v2_feature() {
+        Some(feat) => Err(format!(
+            "unsupported by backend x64: `{feat}` is a ZAL 0.2 (IR v2) feature and the x64 backend is frozen at ZAL 0.1; use --backend vm or --backend cranelift"
+        )),
+        None if prog.ir_version > 1 => Err(format!("unsupported by backend x64: IR v{} (the x64 backend is frozen at IR v1)", prog.ir_version)),
+        None => Ok(()),
+    }
 }
 
 /// Stream B's backend, selected by `--backend x64`.

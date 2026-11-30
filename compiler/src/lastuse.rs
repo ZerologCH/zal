@@ -67,6 +67,7 @@ fn uses_expr(e: &Expr, out: &mut Vec<String>) {
             uses_expr(dur, out);
             uses_block(body, out);
         }
+        ExprKind::Checkpoint { body, .. } => uses_block(body, out),
         ExprKind::Retry { attempts, backoff, body } => {
             uses_expr(attempts, out);
             if let Some(b) = backoff {

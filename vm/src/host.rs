@@ -105,6 +105,11 @@ pub struct MockTool {
     pub echo_arg: usize,
     /// The first N calls return Err("mock failure") (Result types only).
     pub fail_first: u32,
+    /// The first N calls fail as infrastructure (the run traps), whatever
+    /// the return type: a crashed tool proxy, for crash/resume tests.
+    pub crash_first: u32,
+    /// Call number N (1-based) fails as infrastructure; 0 = never.
+    pub crash_at: u32,
     /// Return `<first argument><suffix>` (wrapped in Ok for Result types).
     pub suffix: Option<String>,
     /// Latency by the first (Str) argument, overriding `latency`.
@@ -141,6 +146,8 @@ impl MockHost {
                         echo: cfg.get("echo").and_then(|v| v.as_bool()).unwrap_or(false) || cfg.get("echo_arg").is_some(),
                         echo_arg: cfg.get("echo_arg").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                         fail_first: cfg.get("fail_first").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                        crash_first: cfg.get("crash_first").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                        crash_at: cfg.get("crash_at").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                         suffix: cfg.get("suffix").and_then(|v| v.as_str()).map(String::from),
                         latency_by_arg0: cfg
                             .get("latency_by_arg0")
@@ -169,6 +176,9 @@ impl MockHost {
         let Some(cfg) = cfg else {
             return Ok(zero(&ext.ret, prog));
         };
+        if attempt <= cfg.crash_first || attempt == cfg.crash_at {
+            return Err(format!("mock crash in `{}`", ext.name));
+        }
         if attempt <= cfg.fail_first {
             if let Ty::Result(_, e) = &ext.ret {
                 let err = match **e {

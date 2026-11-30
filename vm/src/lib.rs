@@ -49,6 +49,10 @@ pub struct Stats {
     pub host_calls: u64,
     pub max_inflight: u32,
     pub deferred: u64,
+    /// Checkpoints answered from the journal (durable runs).
+    pub replayed: u64,
+    /// Checkpoints executed and written to the journal (durable runs).
+    pub journaled: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +90,54 @@ struct Fiber {
     awaiters: Vec<u32>,
     gen: u64,
     deadline: Option<Instant>,
+    /// Durable runs only: step-key scopes, innermost last (empty otherwise).
+    dscope: Vec<DScope>,
+}
+
+/// Naming state for step keys inside one fiber. The root scope of the entry
+/// fiber has the empty prefix; a checkpoint body runs in a scope named by
+/// its key, a spawned fiber in `<parent scope>/@<n>`. Keys therefore depend
+/// only on each fiber's own control flow, never on scheduling order, and a
+/// replayed checkpoint (whose body does not run) does not shift later keys.
+struct DScope {
+    prefix: Rc<str>,
+    names: HashMap<Rc<str>, u32>,
+    spawns: u32,
+}
+
+impl DScope {
+    fn new(prefix: Rc<str>) -> Self {
+        DScope { prefix, names: HashMap::new(), spawns: 0 }
+    }
+    fn child(&self, part: &str) -> Rc<str> {
+        if self.prefix.is_empty() {
+            Rc::from(part)
+        } else {
+            Rc::from(format!("{}/{part}", self.prefix))
+        }
+    }
+}
+
+/// Journal of the current durable run.
+struct Durable {
+    run_id: String,
+    store: Box<dyn JournalStore>,
+}
+
+/// Key under which a durable run records what it belongs to.
+const RUN_KEY: &str = "$run";
+
+/// FNV-1a over bytes: stable across processes and Rust versions (the
+/// journal outlives the process that wrote it).
+fn fnv64(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.iter().chain(std::iter::once(&0xFFu8)) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 enum Step {
@@ -155,6 +207,8 @@ pub struct Vm<'p, H: Host, B: Broker> {
     /// Keep `print` output in `output`; an embedder without a reader turns
     /// it off so a printing loop does not grow memory.
     pub keep_output: bool,
+    /// Set by `set_journal`: checkpoints are journaled and replayed.
+    durable: Option<Durable>,
 }
 
 /// Deepest value `str`/`print` format when an allocation guard is installed.
@@ -264,7 +318,108 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             interrupt: None,
             alloc_ok: None,
             keep_output: true,
+            durable: None,
         }
+    }
+
+    /// Make the next runs durable: completed checkpoints are written to
+    /// `store` under `run_id`, and checkpoints already in it are replayed.
+    pub fn set_journal(&mut self, run_id: &str, store: Box<dyn JournalStore>) -> Result<(), String> {
+        journal::validate_run_id(run_id)?;
+        self.durable = Some(Durable { run_id: run_id.to_string(), store });
+        Ok(())
+    }
+
+    /// Give the journal back (e.g. to inspect it after a run).
+    pub fn take_journal(&mut self) -> Option<Box<dyn JournalStore>> {
+        self.durable.take().map(|d| d.store)
+    }
+
+    /// Bind the journal to this program, entry and arguments (a resumed run
+    /// must be the same run).
+    fn begin_durable(&mut self, entry: &str, args: &[Value], fidx: u32) -> Result<(), RunError> {
+        let Some(d) = self.durable.as_mut() else { return Ok(()) };
+        let f = &self.prog.functions[fidx as usize];
+        let args_json: Vec<serde_json::Value> = args.iter().zip(&f.params).map(|(v, (_, t))| value::to_json(v, t, self.prog)).collect();
+        let ir = self.prog.to_json();
+        let a = serde_json::to_string(&args_json).unwrap_or_default();
+        let fp = format!("{:016x}", fnv64(&[ir.as_bytes(), entry.as_bytes(), a.as_bytes()]));
+        let jerr = |m: String| RunError { msg: format!("journal: {m}"), trace: vec![] };
+        let me = serde_json::json!({ "program": fp, "entry": entry });
+        match d.store.get(&d.run_id, RUN_KEY).map_err(jerr)? {
+            Some(e) if e.value == me => {}
+            Some(_) => {
+                return trap(format!(
+                    "journal of run `{}` was written by a different program, entry or arguments; resume needs the same run, or use a new run id",
+                    d.run_id
+                ))
+            }
+            None => d.store.put(&d.run_id, RUN_KEY, JournalEntry { value: me }).map_err(jerr)?,
+        }
+        Ok(())
+    }
+
+    /// `CkptEnter`: (replayed value, true) on a journal hit, else (step key, false).
+    fn ckpt_enter(&mut self, fid: u32, name: &Value, body: u32) -> Result<(Value, bool), String> {
+        let Some(d) = self.durable.as_mut() else { return Ok((Value::Unit, false)) };
+        let Value::Str(name) = name else { return Err("internal: checkpoint name".into()) };
+        let f = &mut self.fibers[fid as usize];
+        if f.dscope.is_empty() {
+            f.dscope.push(DScope::new(Rc::from("")));
+        }
+        let sc = f.dscope.last_mut().unwrap();
+        let n = {
+            let c = sc.names.entry(name.clone()).or_insert(0);
+            *c += 1;
+            *c - 1
+        };
+        let key = sc.child(&format!("{name}#{n}"));
+        match d.store.get(&d.run_id, &key).map_err(|m| format!("journal: {m}"))? {
+            Some(e) => {
+                let ty = &self.prog.functions[body as usize].ret;
+                let v = value::from_json(&e.value, ty, self.prog)
+                    .map_err(|m| format!("journal entry `{key}` does not fit the checkpoint's type `{ty}` ({m}); was the program changed?"))?;
+                self.stats.replayed += 1;
+                Ok((v, true))
+            }
+            None => {
+                f.dscope.push(DScope::new(key.clone()));
+                Ok((Value::Str(key), false))
+            }
+        }
+    }
+
+    /// `CkptLeave`: journal the body's result under its step key.
+    fn ckpt_leave(&mut self, fid: u32, key: &Value, v: &Value, body: u32) -> Result<(), String> {
+        let Some(d) = self.durable.as_mut() else { return Ok(()) };
+        let Value::Str(key) = key else { return Err("internal: checkpoint key".into()) };
+        let f = &mut self.fibers[fid as usize];
+        match f.dscope.last() {
+            Some(s) if f.dscope.len() > 1 && s.prefix == *key => {
+                f.dscope.pop();
+            }
+            _ => return Err("internal: checkpoint scope".into()),
+        }
+        let ty = &self.prog.functions[body as usize].ret;
+        let j = value::to_json(v, ty, self.prog);
+        d.store.put(&d.run_id, key, JournalEntry { value: j }).map_err(|m| format!("journal: {m}"))?;
+        self.stats.journaled += 1;
+        Ok(())
+    }
+
+    /// Durable runs: name the scope of a fiber `parent` just spawned.
+    #[cold]
+    fn durable_spawn(&mut self, parent: u32, child: u32) {
+        let p = &mut self.fibers[parent as usize];
+        if p.dscope.is_empty() {
+            p.dscope.push(DScope::new(Rc::from("")));
+        }
+        let sc = p.dscope.last_mut().unwrap();
+        let prefix = sc.child(&format!("@{}", sc.spawns));
+        sc.spawns += 1;
+        let c = &mut self.fibers[child as usize];
+        c.dscope.clear();
+        c.dscope.push(DScope::new(prefix));
     }
 
     /// Install a hook polled at every deadline check (loop back-edges and
@@ -395,6 +550,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 self.budget.timeout_ms = Some(l.as_millis() as i64);
             }
         }
+        self.begin_durable(entry, &args, fidx)?;
         self.nfib = 0;
         let root = self.new_fiber(fidx, args);
         let mut turns: u64 = 0;
@@ -551,6 +707,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             f.gen = 0;
             f.deadline = None;
+            f.dscope.clear();
         } else {
             self.fibers.push(Fiber {
                 frames,
@@ -562,6 +719,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 awaiters: self.id_pool.pop().unwrap_or_default(),
                 gen: 0,
                 deadline: None,
+                dscope: Vec::new(),
             });
         }
         self.ready.push_back(id);
@@ -887,6 +1045,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             Op::Spawn(fi, argc) => {
                 let c = self.spawn_from(fi, stack, argc as usize);
                 self.fibers[fid as usize].children.push(c);
+                if self.durable.is_some() {
+                    self.durable_spawn(fid, c);
+                }
                 stack.push(Value::Task(c));
                 Some(native::ZAL_NEXT)
             }
@@ -1565,6 +1726,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 Op::Spawn(fi, argc) => {
                     let c = self.spawn_from(fi, stack, argc as usize);
                     self.fibers[fid as usize].children.push(c);
+                    if self.durable.is_some() {
+                        self.durable_spawn(fid, c);
+                    }
                     push!(Value::Task(c));
                 }
                 Op::Await => {
@@ -1662,6 +1826,24 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 Op::Trap => {
                     let m = pop!();
                     fail!("{m}");
+                }
+                Op::CkptEnter(g) => {
+                    let name = pop!();
+                    match self.ckpt_enter(fid, &name, g) {
+                        Ok((v, hit)) => {
+                            push!(v);
+                            push!(Value::Bool(hit));
+                        }
+                        Err(m) => fail!("{m}"),
+                    }
+                }
+                Op::CkptLeave(g) => {
+                    let v = pop!();
+                    let key = pop!();
+                    if let Err(m) = self.ckpt_leave(fid, &key, &v, g) {
+                        fail!("{m}");
+                    }
+                    push!(v);
                 }
                 // Hot builtins run inline; the rest go through `builtin`.
                 Op::Builtin(Builtin::Len, _) => {

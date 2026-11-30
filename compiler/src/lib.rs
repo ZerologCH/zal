@@ -1,4 +1,4 @@
-//! ZAL stage-0 compiler: source → AST → typed/effect-checked → ZAL IR v1.
+//! ZAL stage-0 compiler: source → AST → typed/effect-checked → ZAL IR (v1, or v2 for ZAL 0.2 features).
 
 #![forbid(unsafe_code)]
 

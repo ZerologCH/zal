@@ -1,0 +1,6 @@
+{ "tools": {
+    "build":  { "latency_ms": 5, "result": { "ok": { "id": "art-7", "size": 4096 } } },
+    "test":   { "latency_ms": 5, "result": { "ok": 128 } },
+    "deploy": { "latency_ms": 5, "echo_arg": 1 },
+    "notify": { "result": { "ok": null } }
+} }

@@ -60,6 +60,7 @@ struct FnCtx {
     decls: Vec<(u16, Ty, bool)>,
 }
 
+
 const RECOGNIZED_EFFECT_KINDS: &[&str] = &["tool", "net", "file", "secret", "worker", "deploy"];
 
 pub struct Compiler {
@@ -79,7 +80,10 @@ pub struct Compiler {
     pending_take: Option<u16>,
     /// Type of every source expression (by address), for the native backend.
     pub types: HashMap<usize, Ty>,
+    /// Every checkpoint: (body function, file, line, step name).
+    ckpts: Vec<(u32, String, u32, String)>,
 }
+
 
 fn effect_allowed(declared: &[String], eff: &str) -> bool {
     declared.iter().any(|d| {
@@ -115,6 +119,7 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
         ctx: vec![],
         pending_take: None,
         types: HashMap::new(),
+        ckpts: vec![],
     };
     let mut errors = Vec::new();
     if let Err(e) = c.declare(modules) {
@@ -131,6 +136,10 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
             }
         }
     }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    errors.extend(c.ckpt_types_check());
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -160,6 +169,8 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
             records: c.record_order.iter().map(|n| ir::Record { name: n.clone(), fields: c.records[n].clone() }).collect(),
             enums: c.enum_order.iter().map(|n| ir::Enum { name: n.clone(), variants: c.enums[n].clone() }).collect(),
     };
+    // v1 for every program without IR v2 features (0.1 IR stays v1).
+    prog.ir_version = prog.required_version();
     let seal = ir::tag_seal(&prog);
     for f in &mut prog.functions {
         f.slot_seal = seal;
@@ -223,6 +234,7 @@ pub(crate) fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
             }
             names_in_block(body, out);
         }
+        ExprKind::Checkpoint { body, .. } => names_in_block(body, out),
         _ => {}
     }
 }
@@ -1351,8 +1363,59 @@ impl Compiler {
                 self.emit(Op::Await, line);
                 Ok(v)
             }
+            ExprKind::Checkpoint { name, body } => self.checkpoint(name, body, line),
         }
     }
+
+    /// `checkpoint "name" { body }`: the body is lifted like a `retry` body
+    /// (own scope, captures by value) and bracketed by the journal ops:
+    ///
+    /// ```text
+    /// Const(name); CkptEnter(f); JumpIfTrue(end); <captures>; Call(f); CkptLeave(f); end:
+    /// ```
+    fn checkpoint(&mut self, name: &str, body: &Block, line: u32) -> CResult<Ty> {
+        if self.ctx[0].kind == FnKind::Fn {
+            let f = self.ctx[0].name.clone();
+            return self.err(line, format!("`checkpoint` is not allowed in pure `fn {f}`; make it a `task`"));
+        }
+        let ok = !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !ok {
+            return self.err(line, format!("checkpoint name `{name}` must be 1-64 characters from A-Z a-z 0-9 _ - ."));
+        }
+        let (fidx, caps, t) = self.lift(LiftBody::Block(body), line)?;
+        let rt = self.prune(&t);
+        if rt.contains_task() {
+            return self.err(line, format!("checkpoint `{name}` cannot return a task handle (`{rt}`); await it inside the checkpoint"));
+        }
+        let k = self.konst(Const::Str(name.to_string()));
+        self.emit(Op::Const(k), line);
+        self.emit(Op::CkptEnter(fidx), line);
+        let j = self.emit(Op::JumpIfTrue(0), line);
+        for s in &caps {
+            self.emit(Op::LoadLocal(*s), line);
+        }
+        self.emit(Op::Call(fidx, caps.len() as u16), line);
+        self.emit(Op::CkptLeave(fidx), line);
+        let end = self.here();
+        self.patch(j, end);
+        let file = self.file.clone();
+        self.ckpts.push((fidx, file, line, name.to_string()));
+        Ok(t)
+    }
+
+    /// Checkpoint types settle only after inference: check them once more.
+    fn ckpt_types_check(&self) -> Vec<Diag> {
+        let mut out = Vec::new();
+        for (f, file, line, name) in &self.ckpts {
+            let Some(Some(func)) = self.out.get(*f as usize) else { continue };
+            let t = close(&self.subst, &func.ret);
+            if t.contains_task() {
+                out.push(Diag { file: file.clone(), line: *line, col: 0, msg: format!("checkpoint `{name}` cannot return `{t}`: journals hold plain data, never task handles") });
+            }
+        }
+        out
+    }
+
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, line: u32) -> CResult<Ty> {
         if matches!(op, BinOp::And | BinOp::Or) {

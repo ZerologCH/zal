@@ -360,6 +360,7 @@ impl Printer {
                 up(self.end_expr(dur));
                 up(self.end_block(body));
             }
+            ExprKind::Checkpoint { body, .. } => up(self.end_block(body)),
             ExprKind::Retry { attempts, backoff, body } => {
                 up(self.end_expr(attempts));
                 if let Some(b) = backoff {
@@ -738,6 +739,7 @@ impl Printer {
             }
             ExprKind::Parallel(_) | ExprKind::Race(_) => return None,
             ExprKind::Timeout { dur, body } => format!("timeout({}) {}", self.inl(dur, head)?, self.inline_block(body)?),
+            ExprKind::Checkpoint { name, body } => format!("checkpoint {} {}", quote(name), self.inline_block(body)?),
             ExprKind::Retry { attempts, backoff, body } => {
                 let b = match backoff {
                     Some(b) => format!(", backoff: {}", self.inl(b, head)?),
@@ -981,6 +983,10 @@ impl Printer {
                 self.w(") ");
                 self.block(body, false);
             }
+            ExprKind::Checkpoint { name, body } => {
+                self.w(&format!("checkpoint {} ", quote(name)));
+                self.block(body, false);
+            }
             ExprKind::Retry { attempts, backoff, body } => {
                 self.w("retry(");
                 self.expr(attempts, head);
@@ -1095,7 +1101,7 @@ fn leaf_stmt(s: &Stmt) -> bool {
 /// No nested control flow or blocks: safe to keep on one line inside `{ }`.
 fn leaf_expr(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Parallel(_) | ExprKind::Race(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } => false,
+        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Parallel(_) | ExprKind::Race(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } | ExprKind::Checkpoint { .. } => false,
         ExprKind::Call { args: es, .. } | ExprKind::List(es) | ExprKind::Tuple(es) => es.iter().all(leaf_expr),
         ExprKind::Field(x, _) | ExprKind::TupleIdx(x, _) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::Try(x) | ExprKind::Spawn(x) | ExprKind::Await(x) => leaf_expr(x),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => leaf_expr(a) && leaf_expr(b),
@@ -1111,7 +1117,7 @@ fn wrappable(e: &Expr) -> bool {
         ExprKind::List(es) | ExprKind::Tuple(es) => !es.is_empty(),
         ExprKind::Binary(..) => true,
         ExprKind::Record { fields, .. } => !fields.is_empty(),
-        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } | ExprKind::Parallel(_) | ExprKind::Race(_) => true,
+        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } | ExprKind::Parallel(_) | ExprKind::Race(_) | ExprKind::Checkpoint { .. } => true,
         ExprKind::Field(x, _) | ExprKind::TupleIdx(x, _) | ExprKind::Index(x, _) | ExprKind::Try(x) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::Await(x) | ExprKind::Spawn(x) => wrappable(x),
         _ => false,
     }

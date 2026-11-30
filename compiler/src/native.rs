@@ -468,6 +468,7 @@ impl<'a> Gen<'a> {
                 self.need_async("await")?;
                 format!("({}).wait().await?", self.expr(x)?)
             }
+            ExprKind::Checkpoint { .. } => return Err("`checkpoint` needs the VM (`zal run`); `zal native` supports ZAL 0.1 only".into()),
         })
     }
 
@@ -830,6 +831,10 @@ fn flatten_add<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
 /// Generate the Rust program: types, host trait, mock host, functions, entry
 /// dispatch and a benchmark `main`.
 pub fn generate(modules: &[Module], prog: &Program, types: &HashMap<usize, Ty>) -> Result<Native, String> {
+    // The reference backend is frozen at ZAL 0.1 (IR v1).
+    if let Some(feat) = prog.v2_feature() {
+        return Err(format!("`zal native` (reference Rust backend) supports ZAL 0.1 only; `{feat}` runs on `zal run` (VM or --backend cranelift)"));
+    }
     let mut g = Gen {
         prog,
         types,

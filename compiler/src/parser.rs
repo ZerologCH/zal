@@ -648,6 +648,13 @@ impl<'a> Parser<'a> {
                 self.expect_sym(")")?;
                 ExprKind::Retry { attempts: Box::new(attempts), backoff, body: self.block()? }
             }
+            // `checkpoint` is contextual: only directly before a string, so
+            // a tool or variable may still be called `checkpoint`.
+            Tok::Ident(name) if name == "checkpoint" && matches!(self.peek_at(1), Tok::Str(_)) && !self.toks[(self.pos + 1).min(self.toks.len() - 1)].nl_before => {
+                self.bump();
+                let Tok::Str(step) = self.bump() else { unreachable!("checked above") };
+                ExprKind::Checkpoint { name: step, body: self.block()? }
+            }
             Tok::Ident(name) => {
                 self.bump();
                 let mut path = vec![name];

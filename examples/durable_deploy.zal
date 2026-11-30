@@ -1,0 +1,31 @@
+module examples.durable_deploy
+
+// A release that survives a crash. Every step is a checkpoint: run it with
+// `--run-id <id> --journal <dir>`, and after a crash the same command resumes
+// after the last completed step. Nothing is built, tested or deployed twice.
+
+type Artifact = { id: Str, size: Int }
+
+extern tool build(repo: Str) -> Result<Artifact, Str>
+extern tool test(a: Artifact) -> Result<Int, Str>
+extern tool deploy(a: Artifact, region: Str) -> Result<Str, Str>
+extern tool notify(channel: Str, text: Str) -> Result<Unit, Str>
+
+workflow release(repo: Str, regions: List<Str>) -> Result<List<Str>, Str>
+    requires tool.build, tool.test, tool.deploy, tool.notify
+    budget { timeout: 30min, max_parallel: 4, max_tool_calls: 50 }
+{
+    let artifact = checkpoint "build" {
+        retry(3, backoff: 10ms) { build(repo) }
+    }?
+    let passed = checkpoint "test" { test(artifact) }?
+    ensure passed > 0, "no tests ran"
+    let mut urls: List<Str> = []
+    for region in regions {
+        // One journal entry per region: deploy#0, deploy#1, ...
+        let url = checkpoint "deploy" { deploy(artifact, region) }?
+        urls = push(urls, url)
+    }
+    checkpoint "notify" { notify("releases", repo + " is live in " + str(len(urls)) + " regions") }?
+    Ok(urls)
+}

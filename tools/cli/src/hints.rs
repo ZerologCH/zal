@@ -136,6 +136,16 @@ pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     if m.starts_with("empty `parallel`") || m.starts_with("empty `race`") {
         return Some("add at least one branch expression".into());
     }
+    if m.starts_with("`checkpoint` is not allowed in pure") {
+        let f = q.get(1).map(String::as_str).unwrap_or("").trim_start_matches("fn ");
+        return Some(format!("change `fn {f}` to `task {f}`"));
+    }
+    if m.starts_with("checkpoint name `") {
+        return Some("use a short step name such as \"build\", \"deploy-eu\" or \"notify.slack\"".into());
+    }
+    if m.starts_with("checkpoint `") && (m.contains("cannot return a task") || m.contains("cannot return `")) {
+        return Some("await the task inside the checkpoint and return its plain result".into());
+    }
     None
 }
 
@@ -323,7 +333,7 @@ fn collect_expr(e: &Expr, out: &mut Vec<String>) {
                 collect_expr(b, out);
             }
         }
-        ExprKind::Block(b) | ExprKind::Timeout { body: b, .. } | ExprKind::Retry { body: b, .. } => collect_block(b, out),
+        ExprKind::Block(b) | ExprKind::Timeout { body: b, .. } | ExprKind::Retry { body: b, .. } | ExprKind::Checkpoint { body: b, .. } => collect_block(b, out),
         ExprKind::If { cond, then, els } => {
             collect_expr(cond, out);
             collect_block(then, out);
@@ -375,7 +385,7 @@ fn for_each_match(m: &Module, f: &mut dyn FnMut(u32, Vec<&Pattern>)) {
                 ex(scrut, f);
                 arms.iter().for_each(|(_, b)| ex(b, f));
             }
-            ExprKind::Block(b) | ExprKind::Timeout { body: b, .. } | ExprKind::Retry { body: b, .. } => blk(b, f),
+            ExprKind::Block(b) | ExprKind::Timeout { body: b, .. } | ExprKind::Retry { body: b, .. } | ExprKind::Checkpoint { body: b, .. } => blk(b, f),
             ExprKind::If { cond, then, els } => {
                 ex(cond, f);
                 blk(then, f);
