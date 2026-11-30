@@ -1,0 +1,13 @@
+module lib.text
+
+pub fn shout(s: Str) -> Str {
+    helper(s) + "!"
+}
+
+pub fn helper(s: Str) -> Str {
+    "<" + s + ">"
+}
+
+fn secret_sauce() -> Int {
+    42
+}

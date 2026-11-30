@@ -1,0 +1,5 @@
+// expect-error: `secret_sauce` is private to module `text` ("text.zal")
+// expect-hint: mark it public in "text.zal"
+module t
+import "text.zal" as text
+fn f() -> Int { text.secret_sauce() }

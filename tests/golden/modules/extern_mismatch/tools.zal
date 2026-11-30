@@ -1,0 +1,2 @@
+module lib.tools
+pub extern tool build(repo: Str) -> Result<Str, Str>

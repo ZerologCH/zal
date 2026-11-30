@@ -4,17 +4,68 @@
 pub struct Module {
     pub name: String,
     pub file: String,
+    /// Legacy `import a.b.c`: every name of the loaded module joins one shared
+    /// (global) namespace, as in ZAL 0.1/0.2.
     pub imports: Vec<(String, u32)>,
+    /// ZAL 0.3 `import "path.zal" [as alias] [{ a, B }]`: a separate namespace.
+    pub uses: Vec<Use>,
     pub items: Vec<Item>,
+}
+
+/// One path import (`import "lib/http.zal" as http { get }`).
+#[derive(Clone, Debug)]
+pub struct Use {
+    /// The path as written, relative to the importing file or an import root.
+    pub path: String,
+    /// `as alias`; without it the alias is the file stem (`http` for `lib/http.zal`).
+    pub alias: Option<String>,
+    /// Selectively imported names, usable unqualified: (name, line, col).
+    pub names: Vec<(String, u32, u32)>,
+    pub line: u32,
+    /// Column of the path string.
+    pub col: u32,
+}
+
+impl Use {
+    /// The name under which members are reached (`alias.member`).
+    pub fn alias_name(&self) -> String {
+        self.alias.clone().unwrap_or_else(|| {
+            let stem = self.path.rsplit('/').next().unwrap_or(&self.path);
+            stem.strip_suffix(".zal").unwrap_or(stem).to_string()
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum Item {
-    Record { name: String, fields: Vec<(String, TypeExpr)>, line: u32 },
-    Enum { name: String, variants: Vec<(String, Option<TypeExpr>)>, line: u32 },
+    /// `public`: declared `pub` (visible through path imports, ZAL 0.3).
+    Record { name: String, fields: Vec<(String, TypeExpr)>, line: u32, public: bool },
+    Enum { name: String, variants: Vec<(String, Option<TypeExpr>)>, line: u32, public: bool },
     /// `readonly`: no observable side effects; may run concurrently and out of order.
-    Extern { kind: String, name: String, params: Vec<(String, TypeExpr)>, ret: TypeExpr, readonly: bool, line: u32 },
+    Extern { kind: String, name: String, params: Vec<(String, TypeExpr)>, ret: TypeExpr, readonly: bool, line: u32, public: bool },
     Func(FuncDecl),
+}
+
+impl Item {
+    /// Declared name (tests: their description string).
+    pub fn name(&self) -> &str {
+        match self {
+            Item::Record { name, .. } | Item::Enum { name, .. } | Item::Extern { name, .. } => name,
+            Item::Func(f) => &f.name,
+        }
+    }
+    pub fn line(&self) -> u32 {
+        match self {
+            Item::Record { line, .. } | Item::Enum { line, .. } | Item::Extern { line, .. } => *line,
+            Item::Func(f) => f.line,
+        }
+    }
+    pub fn is_public(&self) -> bool {
+        match self {
+            Item::Record { public, .. } | Item::Enum { public, .. } | Item::Extern { public, .. } => *public,
+            Item::Func(f) => f.public,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +86,12 @@ pub struct FuncDecl {
     pub budget: Vec<(String, Expr)>,
     pub body: Block,
     pub line: u32,
+    pub public: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum TypeExpr {
+    /// A qualified name keeps its dot: `http.Response`.
     Name(String, Vec<TypeExpr>, u32),
     Tuple(Vec<TypeExpr>, u32),
 }

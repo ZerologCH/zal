@@ -1,0 +1,6 @@
+// expect-error: `helper` is imported from two modules
+// expect-hint: keep `helper` in one `{ }` list
+module t
+import "a.zal" as a { helper }
+import "b.zal" as b { helper }
+fn f() -> Int { helper(1) }

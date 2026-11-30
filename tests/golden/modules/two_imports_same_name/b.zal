@@ -1,0 +1,2 @@
+module lib.b
+pub fn helper(x: Int) -> Int { x + 1 }

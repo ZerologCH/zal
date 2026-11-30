@@ -1,0 +1,2 @@
+module lib.cfg
+pub type Config = { name: Str }

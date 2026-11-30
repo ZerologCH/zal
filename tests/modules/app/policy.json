@@ -1,0 +1,1 @@
+{ "grant": ["tool.build", "tool.deploy", "secret.api_key", "tool.call_api"] }

@@ -1,0 +1,5 @@
+// expect-error: `helper` is imported from "util.zal" and also declared in this module
+// expect-hint: rename the local `helper`
+module t
+import "util.zal" as util { helper }
+fn helper(x: Int) -> Int { x }

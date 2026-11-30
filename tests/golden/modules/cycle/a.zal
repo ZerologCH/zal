@@ -1,0 +1,3 @@
+module lib.a
+import "b.zal" as b
+pub fn one() -> Int { b.two() - 1 }

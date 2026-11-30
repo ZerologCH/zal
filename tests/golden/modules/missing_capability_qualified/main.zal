@@ -1,0 +1,5 @@
+// expect-error: calling `tools.build` needs capability `tool.build`; add `requires tool.build` to `w`
+// expect-hint: add `requires tool.build` to `w`
+module t
+import "tools.zal" as tools
+workflow w() -> Result<Str, Str> { tools.build("x") }

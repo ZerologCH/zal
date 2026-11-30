@@ -1,0 +1,13 @@
+module lib.config
+
+pub enum Level { Low, High(Int) }
+
+pub type Config = { name: Str, level: Level }
+
+pub fn make_level(n: Int) -> Level {
+    if n > 0 { Level.High(n) } else { Level.Low }
+}
+
+pub fn render(c: Config) -> Str {
+    "[" + c.name + "]"
+}

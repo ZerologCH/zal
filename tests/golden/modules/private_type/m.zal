@@ -1,0 +1,2 @@
+module lib.m
+type Hidden = { x: Int }

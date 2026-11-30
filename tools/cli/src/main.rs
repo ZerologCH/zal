@@ -1,4 +1,4 @@
-//! `zal` command line: check, build, ir, run, test.
+//! `zal` command line: check, fmt, build, ir, run, test.
 
 #![forbid(unsafe_code)]
 
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-mod hints;
+
 
 // Small-block free lists for the VM's many short-lived values (vm/src/alloc.rs).
 #[global_allocator]
@@ -17,7 +17,7 @@ use zal_vm::host::{JsonlHost, MockHost, PolicyBroker};
 use zal_vm::value::{from_json, to_json};
 use zal_vm::{Broker, FileJournalStore, Host, Vm};
 
-const USAGE: &str = "zal 0.2 — ZeroLog Agent Language (stage-0)
+const USAGE: &str = "zal 0.3 — ZeroLog Agent Language (stage-0)
 
 usage:
   zal check <file.zal> [--json]              type/effect-check a program (--json: one diagnostic per line, with fix hints)
@@ -38,6 +38,7 @@ usage:
 
 options:
   --root <dir>   extra import root (repeatable); defaults: file's dir, ./zal-src, $ZAL_PATH
+                 (`import a.b` searches the roots; `import \"x.zal\"` the importing file's dir first)
 ";
 
 struct Opts {
@@ -304,12 +305,13 @@ fn check_json(o: &Opts) -> Result<(), String> {
             // Written by hand to keep the documented key order.
             for d in &ds {
                 println!(
-                    "{{\"file\":{},\"line\":{},\"col\":{},\"severity\":\"error\",\"message\":{},\"hint\":{}}}",
+                    "{{\"file\":{},\"line\":{},\"col\":{},\"severity\":\"error\",\"message\":{},\"hint\":{},\"code\":{}}}",
                     serde_json::json!(d.file),
                     d.line,
                     d.col,
                     serde_json::json!(d.msg),
-                    serde_json::json!(hints::hint(d, &mods))
+                    serde_json::json!(zal_compiler::hints::hint(d, &mods)),
+                    serde_json::json!(zal_compiler::hints::code(&d.msg))
                 );
             }
             Err(String::new())

@@ -1,0 +1,9 @@
+module rooted.main
+
+// `shared/greet.zal` is not next to this file: it is found through an
+// import root (`--root`, `./zal-src` or `$ZAL_PATH`).
+import "shared/greet.zal" as greet { hello }
+
+fn both(n: Str) -> Str {
+    greet.hello(n) + " / " + hello(n)
+}

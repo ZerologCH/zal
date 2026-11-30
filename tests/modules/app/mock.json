@@ -1,0 +1,6 @@
+{ "tools": {
+    "build":    { "latency_ms": 2, "result": { "ok": "art-7" } },
+    "deploy":   { "latency_ms": 2, "echo_arg": 1 },
+    "api_key":  { "result": "sk-demo-not-a-real-key" },
+    "call_api": { "latency_ms": 2, "result": { "ok": "msg-1" } }
+} }

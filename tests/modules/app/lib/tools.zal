@@ -1,0 +1,19 @@
+module lib.tools
+
+pub extern tool build(repo: Str) -> Result<Str, Str>
+pub extern tool deploy(artifact: Str, region: Str) -> Result<Str, Str>
+pub extern secret api_key() -> Secret<Str>
+extern tool call_api(key: Secret<Str>, body: Str) -> Result<Str, Str>
+
+pub task build_once(repo: Str) -> Result<Str, Str>
+    requires tool.build
+{
+    checkpoint "build" { build(repo) }
+}
+
+// The secret arrives as a parameter from another module.
+pub task announce(key: Secret<Str>, artifact: Str) -> Result<Str, Str>
+    requires tool.call_api
+{
+    checkpoint "announce" { call_api(key, "released " + artifact) }
+}

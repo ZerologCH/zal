@@ -1,0 +1,2 @@
+module lib.util
+fn helper(x: Int) -> Int { x * 2 }

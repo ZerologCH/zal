@@ -20,6 +20,14 @@ use crate::{parse_source, Diag};
 
 const WIDTH: usize = 100;
 
+fn vis(public: bool) -> &'static str {
+    if public {
+        "pub "
+    } else {
+        ""
+    }
+}
+
 /// Format `src`. Errors are parse/lex diagnostics, or an internal diagnostic
 /// when the result could not be proven equivalent (the input stays untouched).
 pub fn format_source(src: &str, file: &str) -> Result<String, Diag> {
@@ -380,12 +388,26 @@ impl Printer {
         self.w(&format!("module {}", m.name));
         self.nl();
         self.last_end = header;
-        if !m.imports.is_empty() {
+        if !m.imports.is_empty() || !m.uses.is_empty() {
             self.blank_line();
-            for (name, line) in &m.imports {
-                self.unit(*line, false);
-                self.w(&format!("import {name}"));
-                self.last_end = *line;
+            // Both import forms, in source order.
+            let mut imps: Vec<(u32, String)> = m.imports.iter().map(|(name, line)| (*line, format!("import {name}"))).collect();
+            for u in &m.uses {
+                let mut s = format!("import {}", quote(&u.path));
+                if let Some(a) = &u.alias {
+                    s.push_str(&format!(" as {a}"));
+                }
+                if !u.names.is_empty() {
+                    let ns: Vec<&str> = u.names.iter().map(|n| n.0.as_str()).collect();
+                    s.push_str(&format!(" {{ {} }}", ns.join(", ")));
+                }
+                imps.push((u.line, s));
+            }
+            imps.sort_by_key(|i| i.0);
+            for (line, text) in imps {
+                self.unit(line, false);
+                self.w(&text);
+                self.last_end = line;
                 self.nl();
             }
         }
@@ -414,20 +436,20 @@ impl Printer {
 
     fn item(&mut self, it: &Item) {
         match it {
-            Item::Record { name, fields, line } => {
+            Item::Record { name, fields, line, public } => {
                 let items: Vec<String> = fields.iter().map(|(f, t)| format!("{f}: {}", ty_str(t))).collect();
-                self.braced_decl(&format!("type {name} = "), &items, *line);
+                self.braced_decl(&format!("{}type {name} = ", vis(*public)), &items, *line);
             }
-            Item::Enum { name, variants, line } => {
+            Item::Enum { name, variants, line, public } => {
                 let items: Vec<String> = variants.iter().map(|(v, t)| t.as_ref().map_or(v.clone(), |t| format!("{v}({})", ty_str(t)))).collect();
-                self.braced_decl(&format!("enum {name} "), &items, *line);
+                self.braced_decl(&format!("{}enum {name} ", vis(*public)), &items, *line);
             }
-            Item::Extern { kind, name, params, ret, readonly, line } => {
+            Item::Extern { kind, name, params, ret, readonly, line, public } => {
                 let mut tail = format!(" -> {}", ty_str(ret));
                 if *readonly {
                     tail.push_str(" readonly");
                 }
-                self.signature(&format!("extern {kind} {name}"), params, &tail, *line);
+                self.signature(&format!("{}extern {kind} {name}", vis(*public)), params, &tail, *line);
             }
             Item::Func(f) => self.func(f),
         }
@@ -500,7 +522,7 @@ impl Printer {
                     FuncKind::Task => "task",
                     _ => "workflow",
                 };
-                self.signature(&format!("{kw} {}", f.name), &f.params, &tail, f.line);
+                self.signature(&format!("{}{kw} {}", vis(f.public), f.name), &f.params, &tail, f.line);
             }
         }
         if !has_clauses {

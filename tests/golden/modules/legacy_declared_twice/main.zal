@@ -1,0 +1,5 @@
+// expect-error: `helper` is declared twice
+// expect-hint: `import "file.zal" as m` keeps names apart
+module t
+import lib.util
+fn helper(x: Int) -> Int { x }

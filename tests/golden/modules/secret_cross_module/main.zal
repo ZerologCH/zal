@@ -1,0 +1,6 @@
+// expect-error: argument 1 of `text.shout` expects `Str`, found `Secret<Str>`
+// expect-hint: declare that parameter as `Secret<Str>`
+module t
+import "text.zal" as text
+import "keys.zal" as keys
+workflow w() -> Str requires secret.api_key { text.shout(keys.api_key()) }

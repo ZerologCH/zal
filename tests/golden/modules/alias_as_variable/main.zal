@@ -1,0 +1,8 @@
+// expect-error: `math` is the alias of an import and cannot name a variable
+// expect-hint: rename the variable
+module t
+import "math.zal" as math
+fn f() -> Int {
+    let math = 3
+    math
+}

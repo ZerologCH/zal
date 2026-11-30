@@ -1,0 +1,5 @@
+// expect-error: expected `cfg.Config`, found `Int`
+// expect-hint: expected `cfg.Config`, found `Int`
+module t
+import "cfg.zal" as cfg
+fn f() -> cfg.Config { 3 }

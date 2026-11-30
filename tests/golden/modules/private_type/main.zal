@@ -1,0 +1,5 @@
+// expect-error: `Hidden` is private to module `m` ("m.zal")
+// expect-hint: mark it public in "m.zal"
+module t
+import "m.zal" as m
+fn f(h: m.Hidden) -> Int { 1 }

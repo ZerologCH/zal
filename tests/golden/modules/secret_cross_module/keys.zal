@@ -1,0 +1,2 @@
+module lib.keys
+pub extern secret api_key() -> Secret<Str>

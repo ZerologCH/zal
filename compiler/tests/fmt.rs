@@ -24,7 +24,7 @@ fn zal_files() -> Vec<PathBuf> {
         }
     }
     let mut out = vec![];
-    for d in ["examples", "zal-src", "tests/golden", "tests/differential", "docs/agents-examples", "benchmarks/workloads"] {
+    for d in ["examples", "zal-src", "tests/golden", "tests/differential", "docs/agents-examples", "benchmarks/workloads", "tests/modules"] {
         walk(&repo().join(d), &mut out);
     }
     out.sort();

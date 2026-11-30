@@ -1,0 +1,5 @@
+module shared.greet
+
+pub fn hello(name: Str) -> Str {
+    "hello " + name
+}

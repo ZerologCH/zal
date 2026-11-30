@@ -1,0 +1,5 @@
+// expect-error: import cycle: 
+// expect-hint: move what both modules need into a third module
+module t
+import "a.zal" as a
+fn f() -> Int { a.one() }

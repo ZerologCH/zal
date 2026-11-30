@@ -1,0 +1,3 @@
+module lib.b
+import "a.zal" as a
+pub fn two() -> Int { 2 }

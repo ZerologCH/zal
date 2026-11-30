@@ -1,5 +1,7 @@
 //! Recursive-descent parser for ZAL v0.1. Grammar: docs/language/grammar.md.
 
+use std::collections::HashSet;
+
 use crate::ast::*;
 use crate::lexer::{Tok, Token};
 use crate::Diag;
@@ -12,6 +14,8 @@ pub struct Parser<'a> {
     no_record: bool,
     /// Current nesting of expressions, blocks, types and patterns.
     depth: u32,
+    /// Aliases of path imports: `alias.member` is a qualified name, not a field.
+    aliases: HashSet<String>,
 }
 
 /// Deepest nesting the parser accepts. Parsing and every later pass recurse
@@ -21,7 +25,7 @@ pub const MAX_NESTING: u32 = 512;
 type PResult<T> = Result<T, Diag>;
 
 pub fn parse(toks: &[Token], file: &str) -> PResult<Module> {
-    let mut p = Parser { toks, pos: 0, file: file.to_string(), no_record: false, depth: 0 };
+    let mut p = Parser { toks, pos: 0, file: file.to_string(), no_record: false, depth: 0, aliases: HashSet::new() };
     p.module()
 }
 
@@ -45,6 +49,19 @@ impl<'a> Parser<'a> {
     }
     fn line(&self) -> u32 {
         self.toks[self.pos].line
+    }
+    fn col(&self) -> u32 {
+        self.toks[self.pos].col
+    }
+    fn ident_at(&self, n: usize, word: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Ident(w) if w == word)
+    }
+    /// A local binding may not reuse an import alias: `alias.x` would be ambiguous.
+    fn not_alias(&self, name: &str) -> PResult<()> {
+        if self.aliases.contains(name) {
+            return self.err(format!("`{name}` is the alias of an import and cannot name a variable; rename the variable"));
+        }
+        Ok(())
     }
     fn nl_before(&self) -> bool {
         self.toks[self.pos].nl_before
@@ -113,37 +130,86 @@ impl<'a> Parser<'a> {
         }
         let name = self.dotted()?;
         let mut imports = Vec::new();
+        let mut uses: Vec<Use> = Vec::new();
         let mut items = Vec::new();
         while self.is_kw("import") {
             let line = self.line();
             self.bump();
-            imports.push((self.dotted()?, line));
+            if let Tok::Str(path) = self.peek().clone() {
+                let col = self.col();
+                self.bump();
+                let alias = if self.ident_at(0, "as") && !self.nl_before() {
+                    self.bump();
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                let mut names = Vec::new();
+                if self.is_sym("{") && !self.nl_before() {
+                    self.bump();
+                    while !self.is_sym("}") {
+                        let (l, c) = (self.line(), self.col());
+                        names.push((self.ident()?, l, c));
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym("}")?;
+                }
+                let u = Use { path, alias, names, line, col };
+                let a = u.alias_name();
+                if !a.starts_with(|c: char| c.is_alphabetic() || c == '_') || !a.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    return Err(Diag { file: self.file.clone(), line, col, msg: format!("import `{}` needs `as <name>`: `{a}` is not a valid alias", u.path) });
+                }
+                if !self.aliases.insert(a.clone()) {
+                    return Err(Diag { file: self.file.clone(), line, col, msg: format!("import alias `{a}` is used twice; give one import another name with `as`") });
+                }
+                uses.push(u);
+            } else {
+                imports.push((self.dotted()?, line));
+            }
         }
         while *self.peek() != Tok::Eof {
             items.push(self.item()?);
         }
-        Ok(Module { name, file: self.file.clone(), imports, items })
+        Ok(Module { name, file: self.file.clone(), imports, uses, items })
     }
 
     fn item(&mut self) -> PResult<Item> {
+        // `pub` and `struct` are contextual so existing programs may use them as names.
+        let public = self.ident_at(0, "pub")
+            && matches!(self.peek_at(1), Tok::Kw("type" | "enum" | "extern" | "fn" | "task" | "workflow") | Tok::Ident(_));
+        if public {
+            if matches!(self.peek_at(1), Tok::Ident(w) if w != "struct") {
+                return self.err("`pub` goes before `fn`, `task`, `workflow`, `type`, `struct`, `enum` or `extern`");
+            }
+            self.bump();
+        }
+        let mut item = self.item_inner()?;
+        match &mut item {
+            Item::Record { public: p, .. } | Item::Enum { public: p, .. } | Item::Extern { public: p, .. } => *p = public,
+            Item::Func(f) if f.kind == FuncKind::Test && public => return self.err("a `test` cannot be `pub`"),
+            Item::Func(f) => f.public = public,
+        }
+        Ok(item)
+    }
+
+    fn item_inner(&mut self) -> PResult<Item> {
         let line = self.line();
         match self.peek().clone() {
+            // `struct Name { a: T }` is another spelling of `type Name = { a: T }`.
+            Tok::Ident(w) if w == "struct" && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::Sym("{")) => {
+                self.bump();
+                let name = self.ident()?;
+                let fields = self.record_fields()?;
+                Ok(Item::Record { name, fields, line, public: false })
+            }
             Tok::Kw("type") => {
                 self.bump();
                 let name = self.ident()?;
                 self.expect_sym("=")?;
-                self.expect_sym("{")?;
-                let mut fields = Vec::new();
-                while !self.is_sym("}") {
-                    let f = self.ident()?;
-                    self.expect_sym(":")?;
-                    fields.push((f, self.ty()?));
-                    if !self.eat_sym(",") {
-                        break;
-                    }
-                }
-                self.expect_sym("}")?;
-                Ok(Item::Record { name, fields, line })
+                let fields = self.record_fields()?;
+                Ok(Item::Record { name, fields, line, public: false })
             }
             Tok::Kw("enum") => {
                 self.bump();
@@ -165,7 +231,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect_sym("}")?;
-                Ok(Item::Enum { name, variants, line })
+                Ok(Item::Enum { name, variants, line, public: false })
             }
             Tok::Kw("extern") => {
                 self.bump();
@@ -179,7 +245,7 @@ impl<'a> Parser<'a> {
                 if readonly {
                     self.bump();
                 }
-                Ok(Item::Extern { kind, name, params, ret, readonly, line })
+                Ok(Item::Extern { kind, name, params, ret, readonly, line, public: false })
             }
             Tok::Kw(k @ ("fn" | "task" | "workflow")) => {
                 self.bump();
@@ -202,8 +268,24 @@ impl<'a> Parser<'a> {
                 };
                 self.func_rest(FuncKind::Test, name, vec![], None, line)
             }
+            Tok::Kw("import") => self.err("imports go directly after the `module` line, before any declaration"),
             t => self.err(format!("expected a declaration (type, enum, extern, fn, task, workflow, test), found {}", describe(&t))),
         }
+    }
+
+    fn record_fields(&mut self) -> PResult<Vec<(String, TypeExpr)>> {
+        self.expect_sym("{")?;
+        let mut fields = Vec::new();
+        while !self.is_sym("}") {
+            let f = self.ident()?;
+            self.expect_sym(":")?;
+            fields.push((f, self.ty()?));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym("}")?;
+        Ok(fields)
     }
 
     fn func_rest(
@@ -248,7 +330,7 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
-        Ok(Item::Func(FuncDecl { kind, name, params, ret, requires, budget, body, line }))
+        Ok(Item::Func(FuncDecl { kind, name, params, ret, requires, budget, body, line, public: false }))
     }
 
     fn params(&mut self) -> PResult<Vec<(String, TypeExpr)>> {
@@ -256,6 +338,7 @@ impl<'a> Parser<'a> {
         let mut ps = Vec::new();
         while !self.is_sym(")") {
             let n = self.ident()?;
+            self.not_alias(&n)?;
             self.expect_sym(":")?;
             ps.push((n, self.ty()?));
             if !self.eat_sym(",") {
@@ -283,7 +366,12 @@ impl<'a> Parser<'a> {
             self.expect_sym(")")?;
             return Ok(TypeExpr::Tuple(ts, line));
         }
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        if self.aliases.contains(&name) && self.is_sym(".") {
+            self.bump();
+            name.push('.');
+            name.push_str(&self.ident()?);
+        }
         let mut args = Vec::new();
         if self.eat_sym("<") {
             loop {
@@ -346,6 +434,9 @@ impl<'a> Parser<'a> {
                 } else {
                     (vec![self.ident()?], false)
                 };
+                for n in &names {
+                    self.not_alias(n)?;
+                }
                 let ty = if self.eat_sym(":") { Some(self.ty()?) } else { None };
                 self.expect_sym("=")?;
                 let value = self.expr()?;
@@ -368,6 +459,7 @@ impl<'a> Parser<'a> {
             Tok::Kw("for") => {
                 self.bump();
                 let var = self.ident()?;
+                self.not_alias(&var)?;
                 if !self.eat_kw("in") {
                     return self.err("expected `in`");
                 }
@@ -657,9 +749,15 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(name) => {
                 self.bump();
+                let qualified = self.aliases.contains(&name) && self.is_sym(".") && matches!(self.peek_at(1), Tok::Ident(_));
                 let mut path = vec![name];
-                // `Enum.Variant` paths: only when the head is capitalized.
-                while path[0].starts_with(char::is_uppercase)
+                if qualified {
+                    // `alias.member`, `alias.Enum.Variant`, `alias.Type { .. }`.
+                    self.bump();
+                    path.push(self.ident()?);
+                }
+                // `Enum.Variant` paths: only when the (member) head is capitalized.
+                while (if qualified { path.len() == 2 && path[1].starts_with(char::is_uppercase) } else { path[0].starts_with(char::is_uppercase) })
                     && self.is_sym(".")
                     && matches!(self.peek_at(1), Tok::Ident(_))
                 {
@@ -671,8 +769,8 @@ impl<'a> Parser<'a> {
                     ExprKind::Call { path, args }
                 } else if self.is_sym("{")
                     && !self.no_record
-                    && path.len() == 1
-                    && path[0].starts_with(char::is_uppercase)
+                    && path.len() == if qualified { 2 } else { 1 }
+                    && path[path.len() - 1].starts_with(char::is_uppercase)
                 {
                     self.bump();
                     let mut fields = Vec::new();
@@ -689,7 +787,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_sym("}")?;
-                    ExprKind::Record { name: path.remove(0), fields }
+                    ExprKind::Record { name: path.join("."), fields }
                 } else if path.len() > 1 {
                     ExprKind::Path(path)
                 } else {

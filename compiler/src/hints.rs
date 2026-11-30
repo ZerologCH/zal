@@ -1,14 +1,57 @@
 //! Fix hints for `zal check --json`, derived from the diagnostic text and the AST.
 //! The human-readable messages stay untouched; this module only reads them.
 
-use zal_compiler::ast::*;
-use zal_compiler::Diag;
+use crate::ast::*;
+use crate::Diag;
 
-const BUILTINS: &[&str] = &[
+pub const BUILTINS: &[&str] = &[
     "len", "push", "get", "set", "remove", "range", "map_new", "map_with_capacity", "map_get", "map_set", "map_has", "map_keys", "str", "print", "join", "await_any", "cancel", "sleep",
     "json_str", "json_get_str", "now_ms",
 ];
-const BUILTIN_TYPES: &[&str] = &["Int", "Bool", "Str", "Unit", "Dur", "List", "Map", "Option", "Result", "Task", "Secret"];
+pub const BUILTIN_TYPES: &[&str] = &["Int", "Bool", "Str", "Unit", "Dur", "List", "Map", "Option", "Result", "Task", "Secret"];
+
+/// Stable category code of a diagnostic (`zal check --json`, LSP `code`).
+/// The message text stays the source of truth; codes group messages so tools
+/// can filter them. Documented in SPEC §14.
+pub fn code(msg: &str) -> &'static str {
+    let m = msg;
+    let has = |s: &str| m.contains(s);
+    if m.starts_with("import cycle:") {
+        "module-cycle"
+    } else if has("` is private to module `") {
+        "module-private"
+    } else if m.starts_with("module `") && has("not found") || m.starts_with("import `") && has("not found") || m.starts_with("cannot read") {
+        "module-not-found"
+    } else if m.starts_with("module `") && has("has no `") {
+        "module-no-member"
+    } else if has("and also declared in this module") || has("is imported from two modules") || has("is declared twice") || m.starts_with("import alias `") {
+        "name-collision"
+    } else if has("is the alias of an import") || has("is not a value; call it") || m.starts_with("imports go directly") || has("declares `module") {
+        "module-syntax"
+    } else if has("is declared with a different signature in another module") {
+        "extern-conflict"
+    } else if has("needs capability") || has("cannot declare `requires`") || m.starts_with("unknown effect kind") || m.starts_with("unknown extern kind") {
+        "effect"
+    } else if has("secret") || has("Secret<") {
+        "secret-leak"
+    } else if has("is not replay-safe") || has("checkpoint") {
+        "durable"
+    } else if has("is pure") {
+        "effect"
+    } else if has("budget") {
+        "budget"
+    } else if has("is not exhaustive") || m.starts_with("unreachable match arm") {
+        "match"
+    } else if m.starts_with("unknown variable") || m.starts_with("unknown name") || m.starts_with("unknown function") || m.starts_with("unknown type") || m.starts_with("unknown record type") || m.starts_with("unknown enum") || has("has no field") || has("has no variant") {
+        "unknown-name"
+    } else if has(": expected `") || has(" argument(s), got ") || has("expects `") || has("`?` ") || has("cannot assign") {
+        "type"
+    } else if m.starts_with("expected ") || m.starts_with("unexpected character") || m.starts_with("unterminated") || m.starts_with("unknown escape") || m.starts_with("unknown duration unit") || m.starts_with("a ZAL file starts") || has("nesting deeper") || m.starts_with("`pub` goes") || has("cannot be `pub`") || m.starts_with("unclosed block") || has("literal out of range") {
+        "syntax"
+    } else {
+        "check"
+    }
+}
 
 pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     let m = d.msg.as_str();
@@ -103,7 +146,55 @@ pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
         return Some("move it inside a `while`/`for` body, or use `return`".into());
     }
     if m.contains("is declared twice") {
-        return Some("rename or remove one of the declarations (all top-level names share one namespace)".into());
+        return Some("rename or remove one of the declarations (a module and everything it loads with `import a.b` share one namespace; `import \"file.zal\" as m` keeps names apart)".into());
+    }
+    if m.contains("` is private to module `") && q.len() >= 2 {
+        let path = m.rsplit("(\"").next().and_then(|r| r.split('"').next()).unwrap_or("");
+        return Some(format!("mark it public in \"{path}\": write `pub` before the declaration of `{q0}`, or use one of the module's `pub` declarations"));
+    }
+    if m.starts_with("module `") && m.contains("has no `") && q.len() >= 2 {
+        let path = m.split("(\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+        let want = path.trim_start_matches("./");
+        let members: Vec<String> = mods
+            .iter()
+            .filter(|md| md.file.ends_with(want) || md.file.ends_with(&format!("{want}.zal")))
+            .flat_map(|md| md.items.iter().filter(|i| i.is_public()).map(|i| i.name().to_string()))
+            .collect();
+        return Some(match near(&q[1], &members) {
+            Some(n) => format!("did you mean `{q0}.{n}`?"),
+            None if members.is_empty() => format!("the module has no `pub` declarations; mark the ones you need `pub` in \"{path}\""),
+            None => format!("public members of `{q0}`: {}", members.join(", ")),
+        });
+    }
+    if m.starts_with("import cycle:") {
+        return Some("move what both modules need into a third module that each of them imports, or merge the modules".into());
+    }
+    if m.starts_with("module `") && m.contains("not found (looked in") {
+        return Some("check the path: it is relative to the importing file, then to --root, ./zal-src and $ZAL_PATH".into());
+    }
+    if m.contains("and also declared in this module") {
+        return Some(format!("rename the local `{q0}`, or remove it from the `{{ }}` list and call the imported one as `<alias>.{q0}`"));
+    }
+    if m.contains("is imported from two modules") {
+        return Some(format!("keep `{q0}` in one `{{ }}` list and reach the other one through its alias (`<alias>.{q0}`)"));
+    }
+    if m.contains("is declared with a different signature in another module") {
+        return Some("declare the extern once, as `pub extern ...`, in a shared module and import it where needed".into());
+    }
+    if m.contains("is the alias of an import and cannot name a variable") {
+        return Some(format!("rename the variable (e.g. `{q0}_value`), or import the module `as` another name"));
+    }
+    if m.starts_with("import alias `") {
+        return Some(format!("give the second import its own name: `import \"...\" as {q0}2`"));
+    }
+    if m.contains("is not a value; call it") {
+        return Some("functions are not values in ZAL: call it (`m.f(...)`) or name a variant (`m.Enum.Variant`)".into());
+    }
+    if m.starts_with("imports go directly after") {
+        return Some("move the `import` line up, directly below `module ...`".into());
+    }
+    if m.starts_with("`pub` goes before") || m.starts_with("a `test` cannot be `pub`") {
+        return Some("write `pub fn`, `pub task`, `pub workflow`, `pub type`, `pub struct`, `pub enum` or `pub extern`; tests are never public".into());
     }
     if m.starts_with("`") && m.contains(" takes ") && m.contains(" argument(s), got ") {
         return Some(match signature(mods, q0) {
@@ -449,7 +540,7 @@ fn for_each_match(m: &Module, f: &mut dyn FnMut(u32, Vec<&Pattern>)) {
 // ---- text helpers ---------------------------------------------------------
 
 /// Backtick-quoted fragments of a message, in order.
-fn quoted(s: &str) -> Vec<String> {
+pub fn quoted(s: &str) -> Vec<String> {
     s.split('`').skip(1).step_by(2).map(String::from).collect()
 }
 
@@ -460,7 +551,7 @@ fn q_after(s: &str, n: usize) -> Option<String> {
 }
 
 /// Closest candidate by edit distance, if it is close enough to be a plausible typo.
-fn near(name: &str, candidates: &[String]) -> Option<String> {
+pub fn near(name: &str, candidates: &[String]) -> Option<String> {
     let limit = match name.chars().count() {
         0 | 1 => 0,
         2..=3 => 1,
@@ -501,7 +592,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zal_compiler::{load_modules, compile_file};
+    use crate::{compile_file, load_modules};
     use std::path::PathBuf;
 
     /// Compile an in-memory program that must fail; return the first diagnostic and its hint.

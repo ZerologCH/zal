@@ -1,0 +1,2 @@
+module lib.text
+pub fn shout(s: Str) -> Str { s + "!" }

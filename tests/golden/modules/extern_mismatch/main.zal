@@ -1,0 +1,6 @@
+// expect-error: extern `build` is declared with a different signature in another module
+// expect-hint: declare the extern once
+module t
+import "tools.zal" as tools
+extern tool build(repo: Str) -> Result<Int, Str>
+workflow w() -> Result<Str, Str> requires tool.build { tools.build("x") }

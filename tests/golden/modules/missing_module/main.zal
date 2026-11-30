@@ -1,0 +1,5 @@
+// expect-error: module `lib/nope.zal` not found
+// expect-hint: relative to the importing file
+module t
+import "lib/nope.zal" as nope
+fn f() -> Int { 1 }

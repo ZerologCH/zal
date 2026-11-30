@@ -1,0 +1,14 @@
+module lib.math
+
+pub fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+pub fn square(x: Int) -> Int {
+    helper(x) * x
+}
+
+// Same name as `helper` in app.main and lib.text: no collision.
+pub fn helper(x: Int) -> Int {
+    x
+}

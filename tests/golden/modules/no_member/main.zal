@@ -1,0 +1,5 @@
+// expect-error: module `math` ("math.zal") has no `ad`
+// expect-hint: did you mean `math.add`?
+module t
+import "math.zal" as math
+fn f() -> Int { math.ad(1, 2) }

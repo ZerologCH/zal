@@ -1,0 +1,47 @@
+module app.main
+
+// ZAL 0.3 multi-module program: three libraries with their own namespaces.
+// `helper`, `Config` and `Level` exist in several modules without colliding.
+import "lib/math.zal" as math { square }
+import "lib/text.zal" as text
+import "lib/config.zal" as cfg
+import "lib/tools.zal" as tools
+
+type Config = { label: Str }
+
+fn helper(x: Int) -> Int {
+    x + 1000
+}
+
+pub fn total(n: Int) -> Int {
+    math.add(square(n), helper(n)) + math.helper(n)
+}
+
+fn level_name(l: cfg.Level) -> Str {
+    match l {
+        cfg.Level.Low => "low",
+        cfg.Level.High(n) => "high " + str(n),
+    }
+}
+
+pub fn describe(name: Str, boost: Int) -> Str {
+    let local = Config { label: text.shout(name) }
+    let c = cfg.Config { name: local.label, level: cfg.make_level(boost) }
+    cfg.render(c) + " / " + level_name(c.level) + " / " + text.helper(name)
+}
+
+// A durable workflow whose steps live in another module, with a secret
+// crossing the module boundary as `Secret<Str>`.
+workflow release(repo: Str, regions: List<Str>) -> Result<List<Str>, Str>
+    requires tool.build, tool.deploy, secret.api_key, tool.call_api
+{
+    let artifact = tools.build_once(repo)?
+    let key = tools.api_key()
+    let mut urls: List<Str> = []
+    for r in regions {
+        let url = checkpoint "deploy" { tools.deploy(artifact, r) }?
+        urls = push(urls, url)
+    }
+    let id = tools.announce(key, artifact)?
+    Ok(push(urls, id))
+}

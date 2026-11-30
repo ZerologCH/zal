@@ -99,6 +99,26 @@ pub struct Compiler {
     replay: HashMap<u32, Replay>,
     /// Every checkpoint: (body function, file, line, step name).
     ckpts: Vec<(u32, String, u32, String)>,
+    /// Host-visible name of each (mangled) extern; see `modules`.
+    host_names: HashMap<String, String>,
+    /// Every named local with its inferred type (for editor hover).
+    locals: Vec<LocalType>,
+}
+
+/// A parameter, `let` or `for` binding and its type, as the checker inferred it.
+#[derive(Clone, Debug)]
+pub struct LocalType {
+    pub file: String,
+    pub line: u32,
+    pub name: String,
+    pub ty: Ty,
+}
+
+/// Result of `analyze`: the compiled program or the diagnostics, plus the
+/// local types seen up to the first error of each function.
+pub struct Analysis {
+    pub result: Result<(ir::Program, HashMap<usize, Ty>), Vec<Diag>>,
+    pub locals: Vec<LocalType>,
 }
 
 /// Builtins that turn their argument into text a log, trace or tool could see.
@@ -122,6 +142,12 @@ pub fn compile_opts(modules: &[Module], fuse_ops: bool) -> Result<ir::Program, V
 /// Compile and also return the resolved type of every expression (by address
 /// into `modules`), which the native backend needs.
 pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program, HashMap<usize, Ty>), Vec<Diag>> {
+    analyze(modules, fuse_ops, &HashMap::new()).result
+}
+
+/// Check and compile; `host_names` maps mangled extern names to the names the
+/// host knows them by (several modules may declare the same host extern).
+pub fn analyze(modules: &[Module], fuse_ops: bool, host_names: &HashMap<String, String>) -> Analysis {
     let mut c = Compiler {
         file: String::new(),
         records: HashMap::new(),
@@ -140,7 +166,17 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
         types: HashMap::new(),
         replay: HashMap::new(),
         ckpts: vec![],
+        host_names: host_names.clone(),
+        locals: vec![],
     };
+    let result = c.run(modules, fuse_ops);
+    let locals = c.locals.iter().map(|l| LocalType { ty: close(&c.subst, &l.ty), ..l.clone() }).collect();
+    Analysis { result, locals }
+}
+
+impl Compiler {
+    fn run(&mut self, modules: &[Module], fuse_ops: bool) -> Result<(ir::Program, HashMap<usize, Ty>), Vec<Diag>> {
+    let c = self;
     let mut errors = Vec::new();
     if let Err(e) = c.declare(modules) {
         return Err(vec![e]);
@@ -164,7 +200,7 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut functions: Vec<ir::Function> = c.out.into_iter().map(|f| f.expect("all declared functions compiled")).collect();
+    let mut functions: Vec<ir::Function> = std::mem::take(&mut c.out).into_iter().map(|f| f.expect("all declared functions compiled")).collect();
     if fuse_ops {
         for f in &mut functions {
             let (code, lines) = fuse(&f.code, &f.lines, &c.consts, &f.slot_tags);
@@ -173,20 +209,20 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
         }
     }
     // Types left open by inference only matter for display; close them as Unit.
-    let subst = c.subst;
+    let subst = &c.subst;
     for f in &mut functions {
-        f.ret = close(&subst, &f.ret);
+        f.ret = close(subst, &f.ret);
         for p in &mut f.params {
-            p.1 = close(&subst, &p.1);
+            p.1 = close(subst, &p.1);
         }
     }
-    let types: HashMap<usize, Ty> = c.types.iter().map(|(k, t)| (*k, close(&subst, t))).collect();
+    let types: HashMap<usize, Ty> = c.types.iter().map(|(k, t)| (*k, close(subst, t))).collect();
     let mut prog = ir::Program {
             ir_version: ir::IR_VERSION,
             module: modules.first().map(|m| m.name.clone()).unwrap_or_default(),
-            consts: c.consts,
+            consts: std::mem::take(&mut c.consts),
             functions,
-            externs: c.extern_out,
+            externs: std::mem::take(&mut c.extern_out),
             records: c.record_order.iter().map(|n| ir::Record { name: n.clone(), fields: c.records[n].clone() }).collect(),
             enums: c.enum_order.iter().map(|n| ir::Enum { name: n.clone(), variants: c.enums[n].clone() }).collect(),
     };
@@ -197,6 +233,7 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
         f.slot_seal = seal;
     }
     Ok((prog, types))
+    }
 }
 
 fn close(subst: &[Option<Ty>], t: &Ty) -> Ty {
@@ -336,7 +373,7 @@ impl Compiler {
             self.file = m.file.clone();
             for item in &m.items {
                 match item {
-                    Item::Record { name, fields, line } => {
+                    Item::Record { name, fields, line, .. } => {
                         let mut fs: Vec<(String, Ty)> = Vec::new();
                         for (f, te) in fields {
                             if fs.iter().any(|(n, _)| n == f) {
@@ -350,7 +387,7 @@ impl Compiler {
                         }
                         self.records.insert(name.clone(), fs);
                     }
-                    Item::Enum { name, variants, line } => {
+                    Item::Enum { name, variants, line, .. } => {
                         let mut vs = Vec::new();
                         for (v, te) in variants {
                             let t = te.as_ref().map(|t| self.texpr(t)).transpose()?;
@@ -361,7 +398,7 @@ impl Compiler {
                         }
                         self.enums.insert(name.clone(), vs);
                     }
-                    Item::Extern { kind, name, params, ret, readonly, line } => {
+                    Item::Extern { kind, name, params, ret, readonly, line, .. } => {
                         if !RECOGNIZED_EFFECT_KINDS.contains(&kind.as_str()) {
                             return self.err(*line, format!("unknown extern kind `{kind}` (use one of {})", RECOGNIZED_EFFECT_KINDS.join(", ")));
                         }
@@ -370,10 +407,25 @@ impl Compiler {
                         if kind == "secret" && !ret.contains_secret() {
                             return self.err(*line, format!("`extern secret {name}` must return `Secret<T>` (or an Option/Result of it), not `{ret}`, so the value stays opaque"));
                         }
-                        let effect = format!("{kind}.{name}");
-                        let idx = self.extern_out.len() as u32;
+                        // Modules declare host externs under their own (mangled)
+                        // names; the host sees one extern per host name.
+                        let host = self.host_names.get(name).cloned().unwrap_or_else(|| name.clone());
+                        let effect = format!("{kind}.{host}");
+                        let idx = match self.extern_out.iter().position(|x| x.name == host) {
+                            Some(i) => {
+                                let x = &self.extern_out[i];
+                                let same = x.effect == effect && x.ret == ret && x.readonly == *readonly && x.params.len() == ps.len() && x.params.iter().zip(&ps).all(|(a, b)| a.1 == b.1);
+                                if !same {
+                                    return self.err(*line, format!("extern `{host}` is declared with a different signature in another module; declare it once in a shared module and import it"));
+                                }
+                                i as u32
+                            }
+                            None => {
+                                self.extern_out.push(ir::Extern { name: host, effect: effect.clone(), params: ps.clone(), ret: ret.clone(), readonly: *readonly });
+                                self.extern_out.len() as u32 - 1
+                            }
+                        };
                         self.externs.insert(name.clone(), ExternSig { idx, params: ps.iter().map(|p| p.1.clone()).collect(), ret: ret.clone(), effect: effect.clone(), readonly: *readonly });
-                        self.extern_out.push(ir::Extern { name: name.clone(), effect, params: ps, ret, readonly: *readonly });
                     }
                     Item::Func(f) => {
                         let params: Vec<Ty> = f.params.iter().map(|(_, t)| self.texpr(t)).collect::<CResult<_>>()?;
@@ -594,6 +646,10 @@ impl Compiler {
         slot
     }
 
+    fn note_local(&mut self, name: &str, ty: &Ty, line: u32) {
+        self.locals.push(LocalType { file: self.file.clone(), line, name: name.to_string(), ty: ty.clone() });
+    }
+
     fn temp(&mut self) -> u16 {
         self.declare_local("$tmp", Ty::Unit, true)
     }
@@ -715,6 +771,7 @@ impl Compiler {
             replay: Replay { file: self.file.clone(), name: f.name.clone(), ..Replay::default() },
         });
         for (n, t) in &named {
+            self.note_local(n, t, f.line);
             self.declare_local(n, t.clone(), false);
         }
         let t = self.block(&f.body)?;
@@ -958,11 +1015,15 @@ impl Compiler {
                     self.unify(&Ty::Tuple(parts.clone()), &t, *line, "tuple destructuring")?;
                     // SplitTuple pushes the elements in order; store them back to front.
                     self.emit(Op::SplitTuple(names.len() as u16), *line);
+                    for (i, n) in names.iter().enumerate() {
+                        self.note_local(n, &parts[i], *line);
+                    }
                     let slots: Vec<u16> = names.iter().enumerate().map(|(i, n)| self.declare_local(n, parts[i].clone(), *mutable)).collect();
                     for slot in slots.iter().rev() {
                         self.emit(Op::StoreLocal(*slot), *line);
                     }
                 } else {
+                    self.note_local(&names[0], &t, *line);
                     let slot = self.declare_local(&names[0], t, *mutable);
                     self.emit(Op::StoreLocal(slot), *line);
                 }
@@ -1058,6 +1119,7 @@ impl Compiler {
                 let zero = self.konst(Const::Int(0));
                 self.emit(Op::Const(zero), *line);
                 self.emit(Op::StoreLocal(i), *line);
+                self.note_local(var, &elem, *line);
                 let v = self.declare_local(var, elem, false);
                 debug_assert!(i == list + 1 && v == list + 2);
                 let top = self.emit(Op::ForNext(list, 0), *line);
