@@ -70,7 +70,7 @@ ZAL is published under the Business Source License 1.1 (see
 its release. Personal and home-lab use, learning and research, and open source
 projects are free. Organizations that want to use ZAL in production or
 integrate it into their products or infrastructure need a commercial license;
-contact us via https://zerolog.ch.
+contact us at info@zerolog.ch.
 
 ## Feedback
 

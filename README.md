@@ -91,7 +91,7 @@ ZAL is source-available under the [Business Source License 1.1](LICENSE).
   projects not run by an organization for its business.
 - **Commercial license required:** production use by organizations, including
   integrating ZAL into their products, services, internal systems or
-  infrastructure, or offering it as a hosted service. Contact us via
-  https://zerolog.ch.
+  infrastructure, or offering it as a hosted service. Contact us at
+  info@zerolog.ch.
 - **Becomes open source:** each version converts to the Apache License 2.0 four
   years after its release (0.1.0 on 2026-11-16).
