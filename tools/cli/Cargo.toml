@@ -15,6 +15,7 @@ path = "src/main.rs"
 zal-ir = { path = "../../ir" }
 zal-compiler = { path = "../../compiler" }
 zal-vm = { path = "../../vm" }
+zal-lsp = { path = "../lsp" }
 serde_json.workspace = true
 zal-backend-cranelift = { path = "../../backends/cranelift", optional = true }
 zal-backend-x64 = { path = "../../backends/x64", optional = true }

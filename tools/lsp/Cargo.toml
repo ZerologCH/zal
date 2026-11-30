@@ -1,0 +1,18 @@
+[package]
+name = "zal-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Language server for ZAL (stdio, JSON-RPC 2.0), fed by zal-compiler"
+
+[lib]
+name = "zal_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zal-lsp"
+path = "src/main.rs"
+
+[dependencies]
+zal-compiler = { path = "../../compiler" }
+serde_json.workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ir", "compiler", "vm", "tools/cli", "tools/prof", "rt", "runtime/aot", "backends/cranelift", "backends/x64"]
+members = ["ir", "compiler", "vm", "tools/cli", "tools/lsp", "tools/prof", "rt", "runtime/aot", "backends/cranelift", "backends/x64"]
 
 [workspace.package]
 version = "0.2.0-dev"

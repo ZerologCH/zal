@@ -1234,6 +1234,7 @@ dependencies = [
  "zal-backend-x64",
  "zal-compiler",
  "zal-ir",
+ "zal-lsp",
  "zal-vm",
 ]
 
@@ -1250,6 +1251,14 @@ version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "zal-lsp"
+version = "0.2.0-dev"
+dependencies = [
+ "serde_json",
+ "zal-compiler",
 ]
 
 [[package]]

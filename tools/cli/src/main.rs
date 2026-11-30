@@ -1,4 +1,4 @@
-//! `zal` command line: check, fmt, build, ir, run, test.
+//! `zal` command line: check, fmt, build, ir, run, test, lsp.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +35,7 @@ usage:
   zal native <file.zal> [-o dir]             compile to a native binary (AOT) with a bench harness
   zal bench <file.zal> --entry <name> --args-file <json> --mock m.json --policy p.json
             [--iters 30] [--warmup 5] [--label name] [--backend ...]   time repeated runs, print one JSON line
+  zal lsp                                    language server on stdin/stdout (JSON-RPC 2.0, LSP 3.17)
 
 options:
   --root <dir>   extra import root (repeatable); defaults: file's dir, ./zal-src, $ZAL_PATH
@@ -566,6 +567,17 @@ fn bench(o: &Opts) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("lsp") {
+        let stdin = std::io::stdin();
+        return match zal_lsp::serve(stdin.lock(), std::io::stdout().lock()) {
+            Ok(0) => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("zal lsp: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match main_inner() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

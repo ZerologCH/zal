@@ -1,0 +1,314 @@
+//! End to end: the `zal-lsp` binary driven over real pipes with a JSON-RPC
+//! session (initialize → didOpen with an error → publishDiagnostics +
+//! codeAction → fixed file → hover, definition, completion, formatting →
+//! shutdown → exit).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+
+const TOOLS: &str = "module lib.tools
+
+pub extern tool build(repo: Str) -> Result<Str, Str>
+pub extern tool deploy(artifact: Str, key: Secret<Str>) -> Result<Str, Str>
+pub extern secret token() -> Secret<Str>
+
+pub task ship(key: Secret<Str>, artifact: Str) -> Result<Str, Str>
+    requires tool.deploy
+{
+    checkpoint \"deploy\" { deploy(artifact, key) }
+}
+
+fn internal() -> Int {
+    1
+}
+";
+
+const CFG: &str = "module lib.cfg
+
+pub type Config = { name: Str, retries: Int }
+";
+
+const GOOD: &str = "module app
+
+import \"lib/tools.zal\" as tools
+import \"lib/cfg.zal\" as cfg { Config }
+
+workflow release(repo: Str) -> Result<Str, Str>
+    requires tool.build, tool.deploy, secret.token
+{
+    let key = tools.token()
+    let c = Config { name: repo, retries: 2 }
+    let art = checkpoint \"build\" { tools.build(c.name) }?
+    tools.ship(key, art)
+}
+";
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next: i64,
+    /// Notifications received while waiting for responses.
+    notes: Vec<Value>,
+}
+
+impl Client {
+    fn start() -> Client {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zal-lsp")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("spawn zal-lsp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Client { child, stdin, stdout, next: 1, notes: vec![] }
+    }
+
+    fn send(&mut self, v: &Value) {
+        let body = serde_json::to_string(v).unwrap();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "server closed stdout");
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Content-Length: ") {
+                len = v.parse().unwrap();
+            }
+        }
+        let mut buf = vec![0; len];
+        self.stdout.read_exact(&mut buf).unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let m = self.recv();
+            if m.get("id") == Some(&json!(id)) {
+                assert!(m.get("error").is_none(), "{method} failed: {m}");
+                return m["result"].clone();
+            }
+            self.notes.push(m);
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// Next `publishDiagnostics` for `uri`.
+    fn diagnostics(&mut self, uri: &str) -> Vec<Value> {
+        loop {
+            let m = match self.notes.iter().position(|n| n["method"] == "textDocument/publishDiagnostics" && n["params"]["uri"] == uri) {
+                Some(i) => self.notes.remove(i),
+                None => self.recv(),
+            };
+            if m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == uri {
+                return m["params"]["diagnostics"].as_array().unwrap().clone();
+            }
+            if m.get("method").is_some() {
+                continue;
+            }
+            panic!("unexpected message {m}");
+        }
+    }
+}
+
+fn uri(p: &Path) -> String {
+    format!("file://{}", p.display())
+}
+
+fn workspace(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zal-lsp-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/tools.zal"), TOOLS).unwrap();
+    std::fs::write(dir.join("lib/cfg.zal"), CFG).unwrap();
+    std::fs::canonicalize(dir).unwrap()
+}
+
+fn pos(u: &str, line: usize, ch: usize) -> Value {
+    json!({"textDocument": {"uri": u}, "position": {"line": line, "character": ch}})
+}
+
+/// Position of `needle` (plus `off` chars) in `text`.
+fn at(text: &str, needle: &str, off: usize) -> (usize, usize) {
+    for (i, l) in text.lines().enumerate() {
+        if let Some(c) = l.find(needle) {
+            return (i, c + off);
+        }
+    }
+    panic!("`{needle}` not in text");
+}
+
+fn hover_text(c: &mut Client, u: &str, text: &str, needle: &str, off: usize) -> String {
+    let (l, ch) = at(text, needle, off);
+    let h = c.request("textDocument/hover", pos(u, l, ch));
+    h["contents"]["value"].as_str().unwrap_or_else(|| panic!("no hover at `{needle}`: {h}")).to_string()
+}
+
+#[test]
+fn full_session_over_pipes() {
+    let dir = workspace("e2e");
+    let main = dir.join("main.zal");
+    let main_uri = uri(&main);
+    let mut c = Client::start();
+
+    let init = c.request("initialize", json!({"processId": null, "rootUri": uri(&dir), "capabilities": {}}));
+    let caps = &init["capabilities"];
+    for k in ["hoverProvider", "definitionProvider", "documentFormattingProvider"] {
+        assert_eq!(caps[k], true, "{k}");
+    }
+    assert_eq!(caps["completionProvider"]["triggerCharacters"], json!(["."]));
+    assert_eq!(caps["codeActionProvider"]["codeActionKinds"], json!(["quickfix"]));
+    c.notify("initialized", json!({}));
+
+    // 1. A file with a missing capability.
+    let bad = GOOD.replace("requires tool.build, tool.deploy, secret.token", "requires tool.deploy, secret.token");
+    c.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "zal", "version": 1, "text": bad}}));
+    let ds = c.diagnostics(&main_uri);
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    let d = &ds[0];
+    assert_eq!(d["code"], "effect");
+    assert_eq!(d["source"], "zal");
+    assert!(d["message"].as_str().unwrap().contains("calling `tools.build` needs capability `tool.build`"), "{d}");
+    assert_eq!(d["data"]["hint"], "add `requires tool.build` to `release`");
+    // The range covers `tools.build` on its line.
+    let (l, ch) = at(&bad, "tools.build", 0);
+    assert_eq!(d["range"], json!({"start": {"line": l, "character": ch}, "end": {"line": l, "character": ch + "tools.build".len()}}));
+
+    // 2. The hint as a quick fix.
+    let acts = c.request("textDocument/codeAction", json!({"textDocument": {"uri": main_uri}, "range": d["range"], "context": {"diagnostics": [d]}}));
+    let act = &acts.as_array().unwrap()[0];
+    assert_eq!(act["kind"], "quickfix");
+    assert_eq!(act["title"], "Add `requires tool.build` to `release`");
+    let edit = &act["edit"]["changes"][&main_uri][0];
+    assert_eq!(edit["newText"], ", tool.build");
+    let (rl, rc) = at(&bad, "secret.token", "secret.token".len());
+    assert_eq!(edit["range"]["start"], json!({"line": rl, "character": rc}));
+
+    // 3. The fixed file: no diagnostics.
+    let fixed = bad.replace("secret.token\n", "secret.token, tool.build\n");
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": fixed}]}));
+    assert_eq!(c.diagnostics(&main_uri), Vec::<Value>::new());
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": GOOD}]}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+    c.notify("textDocument/didSave", json!({"textDocument": {"uri": main_uri}}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+
+    // 4. Hover: extern effect, durable task, secret local, record field, keyword.
+    let h = hover_text(&mut c, &main_uri, GOOD, "tools.build", 7);
+    assert!(h.contains("pub extern tool build(repo: Str) -> Result<Str, Str>") && h.contains("effect: `tool.build`"), "{h}");
+    let h = hover_text(&mut c, &main_uri, GOOD, "tools.ship", 7);
+    assert!(h.contains("pub task ship(key: Secret<Str>, artifact: Str)") && h.contains("checkpoints `\"deploy\"`") && h.contains("Secret<T>"), "{h}");
+    assert!(h.contains("module `lib.tools`"), "{h}");
+    let h = hover_text(&mut c, &main_uri, GOOD, "tools.ship(key", 11);
+    assert!(h.contains("key: Secret<Str>"), "{h}");
+    let h = hover_text(&mut c, &main_uri, GOOD, "c.name)", 2);
+    assert!(h.contains("name: Str") && h.contains("field of `Config`"), "{h}");
+    let h = hover_text(&mut c, &main_uri, GOOD, "checkpoint", 0);
+    assert!(h.contains("durable step"), "{h}");
+    let h = hover_text(&mut c, &main_uri, GOOD, "as tools", 4);
+    assert!(h.contains("import \"lib/tools.zal\"") && h.contains("ship") && !h.contains("internal"), "{h}");
+
+    // 5. Go to definition across the alias.
+    let (l, ch) = at(GOOD, "tools.ship", 7);
+    let def = c.request("textDocument/definition", pos(&main_uri, l, ch));
+    assert_eq!(def["uri"], uri(&dir.join("lib/tools.zal")));
+    let (dl, dc) = at(TOOLS, "ship(", 0);
+    assert_eq!(def["range"]["start"], json!({"line": dl, "character": dc}));
+    let (l, ch) = at(GOOD, "Config {", 1);
+    let def = c.request("textDocument/definition", pos(&main_uri, l, ch));
+    assert_eq!(def["uri"], uri(&dir.join("lib/cfg.zal")));
+    let (l, ch) = at(GOOD, "key, art", 0);
+    let def = c.request("textDocument/definition", pos(&main_uri, l, ch));
+    assert_eq!((def["uri"].as_str().unwrap(), def["range"]["start"]["line"].as_u64().unwrap()), (main_uri.as_str(), at(GOOD, "let key", 0).0 as u64));
+
+    // 6. Completion: members after `tools.`, fields after `c.`, keywords.
+    let typing = GOOD.replace("    tools.ship(key, art)", "    tools.\n    c.\n    tools.ship(key, art)");
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 4}, "contentChanges": [{"text": typing}]}));
+    let _ = c.diagnostics(&main_uri);
+    let l = typing.lines().position(|x| x == "    tools.").unwrap();
+    let items = c.request("textDocument/completion", pos(&main_uri, l, 10));
+    let labels: Vec<&str> = items["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+    for want in ["build", "deploy", "token", "ship"] {
+        assert!(labels.contains(&want), "missing {want}: {labels:?}");
+    }
+    assert!(!labels.contains(&"internal"), "private member offered: {labels:?}");
+    let items = c.request("textDocument/completion", pos(&main_uri, l + 1, 6));
+    let labels: Vec<&str> = items["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["name", "retries"]);
+    let items = c.request("textDocument/completion", pos(&main_uri, l + 2, 4));
+    let labels: Vec<&str> = items["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+    for want in ["key", "art", "checkpoint", "parallel", "map_get", "Secret", "tools", "Config", "release"] {
+        assert!(labels.contains(&want), "missing {want}: {labels:?}");
+    }
+
+    // 7. Formatting via `zal fmt`.
+    let messy = "module app\nimport \"lib/cfg.zal\"   as cfg\nfn  f( x:Int )->Int{x+1}\n";
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 5}, "contentChanges": [{"text": messy}]}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+    let edits = c.request("textDocument/formatting", json!({"textDocument": {"uri": main_uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
+    assert_eq!(edits[0]["newText"], "module app\n\nimport \"lib/cfg.zal\" as cfg\n\nfn f(x: Int) -> Int {\n    x + 1\n}\n");
+
+    // 8. Private access: diagnostic plus a fix in the other module.
+    let private = "module app\nimport \"lib/tools.zal\" as tools\nfn f() -> Int { tools.internal() }\n";
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 6}, "contentChanges": [{"text": private}]}));
+    let ds = c.diagnostics(&main_uri);
+    assert_eq!(ds[0]["code"], "module-private", "{ds:?}");
+    let acts = c.request("textDocument/codeAction", json!({"textDocument": {"uri": main_uri}, "range": ds[0]["range"], "context": {"diagnostics": ds}}));
+    let edit = &acts[0]["edit"]["changes"][uri(&dir.join("lib/tools.zal"))][0];
+    assert_eq!(edit["newText"], "pub ");
+    assert_eq!(edit["range"]["start"], json!({"line": at(TOOLS, "fn internal", 0).0, "character": 0}));
+
+    // 9. Problems inside an imported module are shown on its import.
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 7}, "contentChanges": [{"text": GOOD}]}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+    let tools_uri = uri(&dir.join("lib/tools.zal"));
+    let broken = TOOLS.replace("fn internal() -> Int {\n    1\n}", "fn internal() -> Int {\n    \"one\"\n}");
+    c.notify("textDocument/didOpen", json!({"textDocument": {"uri": tools_uri, "languageId": "zal", "version": 1, "text": broken}}));
+    let mut got_import = false;
+    for _ in 0..2 {
+        let m = c.recv();
+        if m["params"]["uri"] == main_uri {
+            let d = &m["params"]["diagnostics"][0];
+            assert!(d["message"].as_str().unwrap().starts_with("in imported module"), "{d}");
+            assert_eq!(d["range"]["start"]["line"], 2, "the `import \"lib/tools.zal\"` line");
+            assert_eq!(d["relatedInformation"][0]["location"]["uri"], tools_uri);
+            got_import = true;
+        }
+    }
+    assert!(got_import, "main.zal shows the imported module's error");
+    c.notify("textDocument/didClose", json!({"textDocument": {"uri": tools_uri}}));
+
+    // 10. Shutdown and exit with code 0.
+    assert_eq!(c.request("shutdown", Value::Null), Value::Null);
+    c.notify("exit", Value::Null);
+    let status = c.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn protocol_errors() {
+    let mut c = Client::start();
+    // Requests before `initialize` fail with ServerNotInitialized.
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "textDocument/hover", "params": {}}));
+    assert_eq!(c.recv()["error"]["code"], -32002);
+    c.request("initialize", json!({"capabilities": {}}));
+    c.send(&json!({"jsonrpc": "2.0", "id": 7, "method": "workspace/symbol", "params": {}}));
+    assert_eq!(c.recv()["error"]["code"], -32601);
+    c.send(&json!({"jsonrpc": "2.0", "id": 8, "method": "textDocument/hover", "params": {}}));
+    assert_eq!(c.recv()["error"]["code"], -32602);
+    // `exit` without `shutdown`: exit code 1.
+    c.notify("exit", Value::Null);
+    assert_eq!(c.child.wait().unwrap().code(), Some(1));
+}
