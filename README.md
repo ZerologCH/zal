@@ -33,9 +33,20 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 
 ## Status
 
-Version 0.3.0-dev, stage 0, working and tested:
+Version 0.4.0-dev, stage 0, working and tested:
 
-- compiler (types, effects, capabilities), IR v1/v2 with verifier, VM;
+- compiler (types, effects, capabilities), IR v1/v2/v3 with verifier, VM;
+- **generics** (0.4): `fn map<T, U>(..)`, `struct Pair<A, B>`, `enum
+  Either<L, R>` with inference, explicit type arguments and use across
+  modules; monomorphized, so generic code runs as fast as hand-written code
+  (SPEC §13);
+- **closures** (0.4): `|x| x + 1`, functions as values, effect-checked
+  function types `fn(A) -> R` / `task(A) -> R requires(..)`; secrets stay
+  sealed through generics and closures (SPEC §13);
+- **nested budgets** (0.4): `budget(max_tokens: .., max_cost_micros: ..,
+  max_steps: .., timeout: ..) { .. }` → `Result<T, BudgetError>`, only
+  narrowing, token/cost accounting from the host, preserved across
+  checkpoint + resume (SPEC §8.1);
 - **durable workflows** (0.2): `checkpoint "step" { ... }` journals completed
   steps and replays them on resume (`zal run --run-id <id> --journal <dir>`),
   with a static replay-safety check and host protocol v2 (SPEC §11);
@@ -49,8 +60,9 @@ Version 0.3.0-dev, stage 0, working and tested:
   quick fixes (SPEC §14);
 - primary backends: the **VM** and **Cranelift** machine code (`--backend
   cranelift`, JIT or AOT via `zal build … --backend cranelift -o app` against
-  `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2
-  feature identically (differential crash/resume tests);
+  `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2–0.4
+  feature identically (differential crash/resume tests, VM-vs-Cranelift
+  parity suites, identical step counts for budgets);
 - ZAL's **own x86-64 code generator** (`--backend x64`: own encoder, W^X JIT
   memory, own ELF object writer) is **optional and frozen at 0.1**: it keeps
   running 0.1 programs and refuses IR v2 programs (`checkpoint`, `Secret<T>`)
@@ -59,18 +71,18 @@ Version 0.3.0-dev, stage 0, working and tested:
 - automatic parallelization of independent `readonly` tool calls;
 - `zal fmt`, `zal check --json` with fix hints and diagnostic codes, agent
   cheat sheet (docs/AGENTS.md);
-- agent eval v2 (tests/agent-eval): 28 tasks in six categories whose reference
-  solutions are verified offline on the VM and Cranelift (28/28, 144/144 case
-  runs), plus a harness for pass@1 / repair@2 runs against OpenAI-compatible,
+- agent eval v2 (tests/agent-eval): 31 tasks in eight categories whose
+  reference solutions are verified offline on the VM and Cranelift, plus a harness for pass@1 / repair@2 runs against OpenAI-compatible,
   Anthropic and Gemini models (no model results reported yet; the earlier
   8-task study is in REPORT-v1-2026-11-08.md);
 - VM vs native differential suite (tests/differential) and IR fuzzing.
 
 Memory safety, honestly: `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp` and
-`zal-prof` contain no `unsafe` (`#![forbid(unsafe_code)]`). Production `unsafe` lives in the VM
-(unchecked operand stack after IR verification, the native-code ABI, the
-allocator), the Cranelift JIT glue and the frozen x64 JIT; the breakdown per
-crate is in [ARCHITECTURE.md](ARCHITECTURE.md#unsafe-code).
+`zal-prof` contain no `unsafe` (`#![forbid(unsafe_code)]`). The VM, the
+Cranelift glue and the runtimes deny `unsafe` at the crate root and allow it
+only on listed items: unchecked operand stack after IR verification, the
+native-code ABI, the allocators; the frozen x64 JIT is unchanged. The
+inventory per crate and item is in [SECURITY.md](SECURITY.md#unsafe-code).
 
 Performance, honestly: ZAL native is
 about 2.3× faster than a lean generic Rust engine on fixed workflows and

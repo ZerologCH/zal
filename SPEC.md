@@ -1,4 +1,4 @@
-# ZAL Language Specification — v0.3 (stage-0)
+# ZAL Language Specification — v0.4 (stage-0)
 
 Status: implemented by the stage-0 compiler in `compiler/` and the VM in `vm/`.
 Everything in this document is covered by the test suite (`cargo test`) unless
@@ -84,19 +84,23 @@ file      = "module" dotted { import } { item } ;
 import    = "import" dotted                                   (* legacy, shared namespace *)
           | "import" STRING [ "as" IDENT ] [ "{" IDENT { "," IDENT } "}" ] ;
 item      = [ "pub" ] ( record | enum | extern | func ) | test ;
-record    = "type" IDENT "=" "{" [ field { "," field } [","] ] "}"
-          | "struct" IDENT "{" [ field { "," field } [","] ] "}" ;
+tparams   = "<" IDENT { "," IDENT } ">" ;                    (* 0.4, §13 *)
+record    = "type" IDENT [ tparams ] "=" "{" [ field { "," field } [","] ] "}"
+          | "struct" IDENT [ tparams ] "{" [ field { "," field } [","] ] "}" ;
 field     = IDENT ":" type ;
-enum      = "enum" IDENT "{" [ variant { "," variant } [","] ] "}" ;
+enum      = "enum" IDENT [ tparams ] "{" [ variant { "," variant } [","] ] "}" ;
 variant   = IDENT [ "(" type ")" ] ;
 extern    = "extern" KIND IDENT params "->" type ;          (* KIND: tool net file secret worker deploy *)
-func      = ("fn" | "task" | "workflow") IDENT params [ "->" type ] { clause } block ;
+func      = ("fn" | "task" | "workflow") IDENT [ tparams ] params [ "->" type ] { clause } block ;
 test      = "test" STRING { clause } block ;
 clause    = "requires" effect { "," effect }
           | "budget" "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
 effect    = KIND "." ( IDENT | "*" ) ;
 params    = "(" [ IDENT ":" type { "," IDENT ":" type } ] ")" ;
-type      = [ ALIAS "." ] IDENT [ "<" type { "," type } ">" ] | "(" [ type { "," type } ] ")" ;
+type      = [ ALIAS "." ] IDENT [ "<" type { "," type } ">" ] | "(" [ type { "," type } ] ")"
+          | "fn" "(" [ type { "," type } ] ")" [ "->" type ]                  (* pure function type *)
+          | "task" "(" [ type { "," type } ] ")" [ "->" type ]
+            [ "requires" "(" effect { "," effect } ")" ] ;                   (* effectful function type *)
 
 block     = "{" { stmt } [ expr ] "}" ;
 stmt      = "let" ["mut"] ( IDENT | "(" IDENT { "," IDENT } ")" ) [ ":" type ] "=" expr
@@ -110,7 +114,7 @@ stmt      = "let" ["mut"] ( IDENT | "(" IDENT { "," IDENT } ")" ) [ ":" type ] "
           | expr ;
 expr      = binary ;                                        (* precedence below *)
 unary     = ( "-" | "!" | "await" | "spawn" ) unary | postfix ;
-postfix   = primary { "?" | "." IDENT | "." INT | "[" expr "]" } ;
+postfix   = primary { "?" | "." IDENT | "." INT | "[" expr "]" | "(" args ")" } ;  (* call of a function value *)
 primary   = INT | DUR | STRING | "true" | "false" | "(" ")" | "(" expr ")"
           | "(" expr "," expr { "," expr } ")" | "[" [ expr { "," expr } ] "]"
           | block | if | match
@@ -119,7 +123,12 @@ primary   = INT | DUR | STRING | "true" | "false" | "(" ")" | "(" expr ")"
           | "timeout" "(" expr ")" block
           | "retry" "(" expr [ "," "backoff" ":" expr ] ")" block
           | "checkpoint" STRING block                       (* §11 *)
-          | path [ "(" args ")" ] | [ ALIAS "." ] UPPER_IDENT "{" fieldinit { "," fieldinit } "}" ;
+          | "budget" "(" IDENT ":" expr { "," IDENT ":" expr } ")" block   (* §8.1 *)
+          | closure
+          | path [ "<" type { "," type } ">" ] [ "(" args ")" ]
+          | [ ALIAS "." ] UPPER_IDENT "{" fieldinit { "," fieldinit } "}" ;
+closure   = ( "||" | "|" [ IDENT [ ":" type ] { "," IDENT [ ":" type ] } ] "|" )
+            ( expr | "->" type block ) ;                    (* §13 *)
 path      = [ ALIAS "." ] IDENT { "." IDENT } ;                (* ALIAS: an import alias *)
 if        = "if" expr block [ "else" ( if | block ) ] ;
 match     = "match" expr "{" { pattern "=>" expr [","] } "}" ;
@@ -146,7 +155,10 @@ nesting is a compile error.
 | `(A, B, ...)` | tuples, `.0`, `.1`, destructured by `let (a, b) = ...` |
 | `Task<T>` | handle of a concurrently running computation |
 | `Secret<T>` | opaque secret value (§12); `T` may not contain `Secret` or `Task` |
-| records, enums | nominal; declared with `type` and `enum` |
+| records, enums | nominal; declared with `type` and `enum`, optionally generic (`Box<T>`, §13) |
+| `fn(A, B) -> R` | pure function value (closure or function reference, §13) |
+| `task(A) -> R requires(e, ..)` | function value that may use the listed effects |
+| `BudgetError` | built-in enum of programs with `budget(..)` scopes: `Timeout`, `Steps`, `ToolCalls`, `Retries`, `Tokens`, `Cost` |
 
 Type inference is local (unification). Function signatures are explicit; a
 missing return type means `Unit`. Empty containers and `None` take their type
@@ -259,8 +271,65 @@ Budgets are literal and apply to the run whose entry is the workflow:
   (backpressure) instead of failing.
 - `max_tool_calls` aborts the run on the first call over the limit.
 
-Budgets of nested workflows called from another workflow are not enforced in
-v0.1 (*reserved*). Memory, token and cost budgets are *reserved*.
+Since 0.4 a workflow budget may also limit `max_steps`, `max_retries`,
+`max_tokens` and `max_cost_micros` (below); crossing one traps the run like
+`max_tool_calls`. A broker's caps (`"caps": {"max_tokens": ..}` in a policy)
+are ceilings for every key. Budgets of nested workflows called from another
+workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
+memory budgets are *reserved*.
+
+### 8.1 Nested budget scopes (0.4)
+
+```zal
+let r = budget(max_tokens: 20_000, max_cost_micros: 500_000, timeout: 2min) {
+    summarise(docs)?
+}
+match r {
+    Ok(summary) => publish(summary),
+    Err(e) => fallback(e),        // e: BudgetError
+}
+```
+
+`budget(limits) { body }` has the type `Result<T, BudgetError>` where `T` is
+the body's type. The body is compiled like a `checkpoint` body (§7 rules 1–2:
+own function, captures read-only, `return`/`?` leave the body) and runs as its
+own fiber in a new budget scope. Keys (each a positive literal):
+
+| Key | Counts | Unit |
+|---|---|---|
+| `timeout` | wall time of the scope | duration |
+| `max_steps` | calls plus taken backward jumps (loop iterations) of every fiber in the scope | steps |
+| `max_tool_calls` | extern calls started in the scope | calls |
+| `max_retries` | repeated `retry` attempts (the first attempt is not a retry) | attempts |
+| `max_tokens` | tokens the host reports for calls made in the scope | tokens |
+| `max_cost_micros` | cost the host reports, as an integer (1 USD = 1_000_000) | micro-units |
+
+`max_parallel` is only allowed on a workflow.
+
+- **Only narrowing.** Usage is charged to the scope *and every enclosing scope*
+  (and the workflow budget), so an inner scope can never allow more than an
+  outer one: whichever limit is crossed first fails its own scope. When an
+  inner literal exceeds a statically known enclosing literal (lexically
+  enclosing `budget(..)` scopes and the workflow's `budget { }`), the
+  compiler rejects it with a fix hint; zero or negative limits are errors.
+- **Failure.** Crossing a limit cancels the scope's fibers and their in-flight
+  host calls and yields `Err(BudgetError.<Kind>)`. A tool call over
+  `max_tool_calls` is not started; a result that crosses `max_tokens` or
+  `max_cost_micros` is not delivered. Steps are counted exactly and checked at
+  least every 4096 steps, at every suspension and when the scope ends.
+- **Accounting from the host.** A host reports usage with a result:
+  `{"id":1,"ok":..,"usage":{"tokens":812,"cost_micros":2400}}` (JSONL host),
+  `Host::usage` (embedders), `"usage"` in a mock tool. Negative or fractional
+  values are host failures (fail closed). All arithmetic is integer and
+  saturating, so VM and Cranelift account identically.
+- **Durable runs.** A journaled checkpoint also records the usage of its body
+  (`"usage"` in the journal line). On resume a replayed checkpoint charges it
+  again, so a scope fails at the same point it would have without the crash.
+  `budget(timeout: ..)` is timing-dependent and, like `timeout`, not allowed in
+  replayed code of durable functions (§11.1); the other limits are.
+
+Budget scopes, `RetryTick` and the new workflow limits are IR v3 (§9); every
+other program keeps its IR version.
 
 ## 9. Execution model and host ABI
 
@@ -306,9 +375,11 @@ that does not answer the hello with protocol 2 within 10 s is refused (fail
 closed). Parameters declared `Secret<T>` are sent in clear: the tool needs the
 value, and the broker allowed the program to hand it over.
 
-IR versions: the VM reads IR v1 and v2. IR v2 adds `CkptEnter`/`CkptLeave`
-and the `Secret` type; the compiler writes `ir_version: 1` for every program
-that uses neither, so 0.1 programs keep producing identical IR v1.
+IR versions: the VM reads IR v1, v2 and v3. IR v2 adds `CkptEnter`/`CkptLeave`
+and the `Secret` type; IR v3 adds `BudgetSpawn`/`BudgetAwait`/`RetryTick` and
+the step, retry, token and cost limits of a budget. The compiler writes the
+lowest version a program needs, so 0.1 programs keep producing identical IR
+v1. Generics and closures need no IR support (§13).
 
 ## 10. Built-in functions
 
@@ -424,10 +495,81 @@ drops (copies made by the JSON layer at the host boundary are outside the
 VM's control). Secrets never occur in IR constants: there is no literal for
 them.
 
-## 13. Reserved for later versions
+## 13. Generics and closures (0.4)
 
-Generics in user code, closures, nested budgets, memory/token/cost budgets,
-re-exports (`pub import`), glob imports.
+```zal
+struct Pair<A, B> { first: A, second: B }
+enum Either<L, R> { Left(L), Right(R) }
+
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let mut out: List<U> = []
+    for x in xs { out = push(out, f(x)) }
+    out
+}
+fn make_adder(n: Int) -> fn(Int) -> Int { |x| x + n }
+
+let lens = map(names, |s| len(s))           // T = Str, U = Int inferred
+let strs = map<Int, Str>(range(3), |i| str(i))
+```
+
+**Generics.** `fn`, `task`, `workflow`, `struct`/`type` and `enum` take type
+parameters. Type arguments are inferred at call sites and in literals; they
+can be given explicitly (`map<Int, Str>(..)`, each argument a capitalized
+type, tuple or function type). Generic types are written with their arguments
+everywhere (`Box<Int>`, `lib.Box<Int>`); a wrong count is an error with the
+expected form. Generic declarations work across modules like any other `pub`
+member (`lib.map(..)`, `lib.Box<T>`).
+
+A generic body is checked once with its type parameters held abstract: a value
+of a type parameter can be stored, passed, returned and put into containers,
+but no operator, comparison, pattern, field access or text conversion
+(`str`, `print`, ..) applies to it, because it may be a secret, a function or
+any other type. Generic code that needs such an operation takes a function
+parameter (`eq: fn(T, T) -> Bool`, `show: fn(T) -> Str`). The compiler then
+*monomorphizes*: every instance (`map<Int, Str>`, `Pair<Int, Str>`) is
+compiled and checked with concrete types, which is what VM and Cranelift run.
+Instances of generic records and enums may not hold a `Secret` or a function
+value (records and enums can be printed and journaled, §12); a generic
+function may receive and pass on a `Secret<T>`. Instantiation that does not
+terminate (a generic function calling itself with an ever larger type
+argument) is an error.
+
+**Closures and function values.** `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }`
+and `|| 42` are closures; a declared `fn`/`task`/`workflow` used as a value
+(`map(xs, double)`, `lib.twice`) is a function value without captures.
+Closures capture the variables they use *by value* when they are created
+(read-only copies, as in concurrent blocks, §7); assigning to a captured
+variable is an error. A function value is called like a function (`f(x)`) or
+directly (`make_adder(1)(2)`); a local that is not of a function type does not
+shadow a declared function of the same name.
+
+**Effects.** `fn(A) -> R` is pure. `task(A) -> R requires(tool.x, net.*)`
+may use the listed effects, and calling a value of that type needs them in
+the caller's `requires`. A closure takes its parameter types and its effects
+from the expected type (a parameter, an annotated `let`, a return type);
+without one it is pure. Its body may only use the effects of its type, so a
+closure can never hide an effect. A declared task used as a value fits a
+function type whose effects cover the task's. Function types unify only with
+the same parameter, result and effect lists.
+
+**Opaque.** A closure may capture a secret, so function values are as opaque
+as secrets: no `str`/`print`/`json_str`, no `==`/`<`/`+`, not in record fields
+or enum payloads, not as extern parameters or results, not as workflow
+parameters or results, not as checkpoint results. `checkpoint` is not allowed
+inside a closure (its step key would depend on the caller).
+
+**Implementation.** Closures are *defunctionalized*: every function type of
+the program becomes an enum whose variants are the closures of that type
+(payload: the captured values), plus a dispatch function `$apply[<type>]`
+that calls the closure's lifted body. Calls of function values are calls of
+the dispatch function. The IR therefore keeps static call targets (the
+verifier still proves effects), and generic and closure programs are plain
+IR v1/v2 that every backend runs identically. The frozen `zal native` and x64
+backends are not extended (`zal native` refuses generic and closure
+programs).
+
+Reserved for later versions: trait-like bounds on type parameters, closures
+that capture by reference, re-exports (`pub import`), glob imports.
 
 ## 14. Tooling: diagnostics and the language server
 
@@ -436,7 +578,9 @@ re-exports (`pub import`), glob imports.
 suggestion or `null`) and `code`, a stable category: `syntax`, `type`,
 `unknown-name`, `effect`, `budget`, `match`, `durable`, `secret-leak`,
 `module-not-found`, `module-private`, `module-no-member`, `module-cycle`,
-`module-syntax`, `name-collision`, `extern-conflict`, `check`. The message text
+`module-syntax`, `name-collision`, `extern-conflict`, `generic` (type
+parameters and arguments, 0.4), `closure` (function values and types, 0.4),
+`check`. Diagnostics of 0.4 features end in their fix, which `hint` repeats. The message text
 stays authoritative; codes group messages.
 
 `zal lsp` (also the `zal-lsp` binary) is a Language Server (LSP 3.17, JSON-RPC
@@ -446,4 +590,8 @@ the import line), and answers hover (signatures, effects, checkpoints,
 `Secret<T>`, inferred local types), go-to-definition (also through import
 aliases), completion (keywords, effects, `alias.` members, enum variants,
 record fields, builtins), formatting (the `zal fmt` formatter) and code actions
-(fix hints as quick fixes). Open, unsaved buffers are used for imports.
+(fix hints as quick fixes). Open, unsaved buffers are used for imports. Since
+0.4 hover shows generic signatures, inferred closure types (`fn(Int) -> Int`)
+and instances (`Box<Int>`); completion offers `BudgetError` and its variants
+and fields of generic records; `zal fmt` formats type parameters, function
+types, closures and `budget(..)` scopes.

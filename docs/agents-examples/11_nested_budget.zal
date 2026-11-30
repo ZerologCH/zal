@@ -1,0 +1,25 @@
+module agents.nested_budget
+
+// A nested budget can only narrow the workflow's budget. It yields
+// Result<T, BudgetError>; the host reports tokens and cost per call.
+extern tool llm(prompt: Str) -> Result<Str, Str>
+
+task draft(topic: Str) -> Result<Str, Str> requires tool.llm {
+    let outline = llm("outline: " + topic)?
+    llm("write: " + outline)
+}
+
+workflow article(topic: Str) -> Result<Str, Str>
+    requires tool.llm
+    budget { timeout: 10min, max_tokens: 200_000, max_cost_micros: 5_000_000 }
+{
+    let attempt = budget(max_tokens: 50_000, max_cost_micros: 1_000_000) { draft(topic) }
+    match attempt {
+        Ok(text) => text,
+        Err(e) => match e {
+            BudgetError.Tokens => Err("draft needed too many tokens"),
+            BudgetError.Cost => Err("draft was too expensive"),
+            _ => Err("draft stopped by its budget"),
+        },
+    }
+}

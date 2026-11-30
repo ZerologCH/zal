@@ -1,6 +1,6 @@
 # Agent eval v2
 
-28 curated tasks that agents typically write in ZAL, each with a reference
+31 curated tasks that agents typically write in ZAL, each with a reference
 solution, a mock host, a capability policy and expected results. The suite
 answers two separate questions and keeps them apart:
 
@@ -25,7 +25,7 @@ REPORT.md                     measured results
 REPORT-v1-2026-11-08.md       the earlier 8-task study (one model)
 ```
 
-`backends/cranelift/tests/agent_eval.rs` checks the same 28 references inside
+`backends/cranelift/tests/agent_eval.rs` checks the same 31 references inside
 `cargo test` through the library (VM and Cranelift, in-memory journal), so the
 CLI path and the library path verify each other.
 
@@ -61,14 +61,18 @@ CLI path and the library path verify each other.
 | 26_repair_replay | Repair: replay-unsafe call | diagnostics | medium | 2 | yes |  |
 | 27_repair_secret_leak | Repair: secret leak into a log | diagnostics | medium | 1 |  | yes |
 | 28_repair_private_module | Repair: private member of another module | diagnostics | medium | 1 |  |  |
+| 29_generic_pipeline | Generic helpers with closures (0.4) | generics | medium | 3 |  |  |
+| 30_token_budget | Token budget around an LLM step (0.4) | budgets | hard | 2 |  |  |
+| 31_repair_closure_effect | Repair: effect hidden in a pure closure (0.4) | diagnostics | medium | 1 |  |  |
 
 Categories: **types-results** (records, enums, `Result`, `Option`, pattern
 matching, error messages), **concurrency** (fan-out, `race`, `timeout`,
 retries, budgets), **durable** (`checkpoint` workflows, crash and resume,
 idempotency, compensation), **secrets** (`Secret<T>`, least-privilege policies,
 negative checks against leaks), **modules** (tool libraries and orchestrators
-with `import "..." as ...`), **diagnostics** (single-shot repair from
-`zal check --json` output with codes and fix hints).
+with `import "..." as ...`), **generics** (generic helpers with closures,
+0.4), **budgets** (nested token/cost budgets, 0.4), **diagnostics**
+(single-shot repair from `zal check --json` output with codes and fix hints).
 
 ## task.json
 

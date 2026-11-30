@@ -46,18 +46,28 @@ Implemented on the main branch and listed in the changelog; ships with the
 - Agent eval v2: 28 tasks with reference solutions verified on the VM and
   Cranelift, and a harness for measuring models (tests/agent-eval).
 
-Still open before 0.3.0: rename in the language server, editor packages with
-syntax highlighting for common editors, and the first measured model runs of
-agent eval v2.
+Still open: editor packages with syntax highlighting for common editors and
+the first measured model runs of agent eval v2.
 
-## 0.4: richer language
+## 0.4: richer language (implemented, 0.4.0-dev)
 
-- Generics in user code (SPEC §13).
-- Closures (SPEC §13).
-- Nested budgets: a sub-block can get its own, tighter timeout and call limits
-  inside a workflow budget (SPEC §13).
-- Memory, token and cost budgets in addition to time, parallelism and tool
-  calls (SPEC §13).
+Implemented on the main branch and listed in the changelog; ships with the
+0.4.0 release.
+
+- Generics in user code: type parameters on functions, tasks, workflows,
+  records and enums, inferred or explicit type arguments, across modules;
+  monomorphized, so VM and Cranelift run plain code (SPEC §13).
+- Closures and function values with effect-checked function types
+  (`fn(A) -> R`, `task(A) -> R requires(..)`); `Secret<T>` stays sealed
+  through generics and closures (SPEC §13).
+- Nested budgets: `budget(..) { }` scopes that can only narrow the enclosing
+  budget, with step, tool-call, retry, token and cost limits (integer
+  micro-units), host-reported usage and accounting that survives checkpoint
+  and resume (SPEC §8.1).
+- An `unsafe` audit with a per-crate inventory (SECURITY.md).
+
+Still open: rename in the language server, bounds on type parameters,
+per-scope `max_parallel`, memory budgets.
 
 ## Towards 1.0: stability
 

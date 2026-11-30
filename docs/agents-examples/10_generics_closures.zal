@@ -1,0 +1,56 @@
+module agents.generics_closures
+
+// Generic helpers take closures; type arguments are inferred.
+type Ranked<T> = { item: T, score: Int }
+
+extern tool fetch(url: Str) -> Result<Str, Str> readonly
+
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let mut out: List<U> = []
+    for x in xs {
+        out = push(out, f(x))
+    }
+    out
+}
+
+fn keep<T>(xs: List<T>, ok: fn(T) -> Bool) -> List<T> {
+    let mut out: List<T> = []
+    for x in xs {
+        if ok(x) {
+            out = push(out, x)
+        }
+    }
+    out
+}
+
+fn best<T>(xs: List<Ranked<T>>, fallback: T) -> T {
+    let mut top = Ranked { item: fallback, score: -1 }
+    for r in xs {
+        if r.score > top.score {
+            top = r
+        }
+    }
+    top.item
+}
+
+// An effectful closure needs a function type that lists the effect.
+task fetch_all(urls: List<Str>, get: task(Str) -> Result<Str, Str> requires(tool.fetch)) -> List<Str>
+    requires tool.fetch
+{
+    let mut pages: List<Str> = []
+    for u in urls {
+        match get(u) {
+            Ok(p) => {
+                pages = push(pages, p)
+            },
+            Err(_) => {},
+        }
+    }
+    pages
+}
+
+task longest_page(urls: List<Str>, min_len: Int) -> Str requires tool.fetch {
+    let pages = fetch_all(urls, |u| fetch(u))
+    let long = keep(pages, |p| len(p) >= min_len)
+    best(map(long, |p| Ranked { item: p, score: len(p) }), "")
+}

@@ -1,10 +1,10 @@
 # Architecture
 
 ```text
- .zal source ──► lexer ─► parser ─► AST ─► modules ─► check+lower ─► ZAL IR v1/v2 (JSON, versioned)
+ .zal source ──► lexer ─► parser ─► AST ─► modules ─► check+lower ─► ZAL IR v1/v2/v3 (JSON, versioned)
                                          (types, effects,                │
-                                          capabilities,                   ▼
-                                          lambda lifting)        ZAL VM (vm/)
+                                          capabilities, generics,         ▼
+                                          closures, lambda lifting)  ZAL VM (vm/)
                                                                   fibers, timers,
                                                                   budgets, traps
                                                                        │ every extern call
@@ -61,7 +61,30 @@ Externs keep their host names (several modules may declare the same one).
 The checker, IR, VM and backends therefore see one flat namespace without
 collisions, and diagnostics are translated back to the names used in the file
 they point into. Legacy `import a.b` modules keep sharing the global
-namespace unchanged.
+namespace unchanged. Resolution tracks local bindings and type parameters, so
+a declared function used as a value (`map(xs, lib.twice)`) is renamed while a
+local of the same name and a type parameter `T` are not.
+
+Generics (0.4) are monomorphized inside the checker. A generic function is
+checked once with rigid type parameters (`Ty::Param`: no operator, pattern,
+field or text conversion applies) and its code discarded; each call records
+an instantiation request with fresh type variables, and after the main pass a
+worklist compiles every instance (`map<Int, Str>`) with concrete types,
+including instances reached from instances (bounded nesting depth). Generic
+records and enums are `Ty::App(name, args)` during checking; field and tag
+positions do not depend on the arguments, so code is emitted directly, and
+the IR gets one nominal record/enum per instance (`Pair<Int, Str>`).
+
+Closures (0.4) are lambda-lifted like concurrent blocks (captures by value
+become the first parameters) and then defunctionalized: each function type
+becomes an enum whose variants are its closures (payload: the captured
+values), and a dispatch function `$apply[<type>]` matches on the variant and
+calls the lifted body. Closure literals, function references and calls of
+function values are emitted with placeholder operands and patched once all
+types are settled. The IR has no function values and only static call targets,
+so the verifier's effect proof, the VM, Cranelift and the durable machinery
+need nothing new. Function types carry effects; a closure takes them from the
+expected type and is pure otherwise.
 
 One pass per function: every expression is typed by unification and lowered to
 stack bytecode in the same walk. Concurrent blocks are lambda-lifted into
@@ -81,6 +104,21 @@ separate functions whose parameters are the captured variables, which is how the
   and their in-flight host calls.
 - Traps carry a ZAL stack trace (function, line).
 
+- Budgets (`vm/src/budget.rs`, IR v3): every fiber carries its meters,
+  outermost first: the run's meter (workflow limits on steps, retries,
+  tokens, cost), one per enclosing `budget(..)` scope, one per open
+  checkpoint body of a durable run. `BudgetSpawn` starts the scope's fiber
+  with a new scope meter; spawned fibers inherit their parent's meters.
+  Usage is charged to all meters of the fiber that caused it: tool calls when
+  issued, tokens/cost when the host reports them (`Host::usage`), retries at
+  `RetryTick`, steps from the preemption counter (exactly the events the
+  interpreter and Cranelift code already count: calls and taken backward
+  jumps) at every slice limit, checkpoint boundary and turn end. A crossed
+  scope limit marks the meter failed and wakes the scope's awaiter, whose
+  `BudgetAwait` cancels the scope's fibers and pushes `Err(BudgetError.X)`;
+  fibers of a failed scope park until cancelled. Checkpoint meters are
+  journaled with the result and charged again on replay.
+
 - Durable runs (`Vm::set_journal`): `CkptEnter` pops the step name, computes
   the key from the fiber's scope stack and either pushes the replayed value and
   `true` or the key and `false`; `JumpIfTrue` skips the body call on a hit;
@@ -91,8 +129,9 @@ separate functions whose parameters are the captured variables, which is how the
 
 ## IR
 
-`ir/src/lib.rs` defines the IR. It is versioned (`ir_version` 1 or 2); the VM
-reads both and refuses others. IR v1 is stack bytecode plus static facts per
+`ir/src/lib.rs` defines the IR. It is versioned (`ir_version` 1, 2 or 3); the
+VM reads all three and refuses others. IR v3 (0.4) adds `BudgetSpawn`,
+`BudgetAwait`, `RetryTick` and the step/retry/token/cost fields of `Budget`. IR v1 is stack bytecode plus static facts per
 function (effects, budget, param/return types) and extern signatures. IR v2
 adds `CkptEnter`/`CkptLeave` and `Ty::Secret`; the compiler writes v1 for every
 program without them, and the verifier refuses v2 features in a v1 file. A
@@ -111,14 +150,7 @@ Cranelift.
 
 ## Unsafe code
 
-| Crate | `unsafe` sites | What for |
-|---|---|---|
-| `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp`, `zal-prof` | 0 | `#![forbid(unsafe_code)]` |
-| `zal-vm` | 68 (`native.rs` 32, `rt.rs` 20, `lib.rs` 10, `alloc.rs` 5, `value.rs` 1) | unchecked operand-stack access proven by the IR verifier, the `extern "C"` runtime ABI for machine code, the size-class allocator, moving values into one `Rc<[Value]>` |
-| `zal-backend-cranelift` | 4 | calling JIT-compiled function pointers, JIT memory |
-| `zal-backend-x64` (frozen) | 10 | own W^X JIT memory (`mmap`/`mprotect`), function pointers |
-| `zal-rt`, `zal-aot` | 8, 2 | allocator and C entry point of the frozen reference backend and AOT executables |
-
-Counted as `unsafe { }` blocks, `unsafe fn` and `unsafe impl` in `src/`
-(tests excluded). The 0.2 features (checkpoint, journal stores, secrets) and the 0.3
-features (modules, language server) added none.
+`unsafe` is confined to machine-code, allocator and FFI boundaries; every other
+crate forbids it. The inventory per crate and item, with the reason for each,
+is in [SECURITY.md](SECURITY.md#unsafe-code). The 0.2, 0.3 and 0.4 features
+added none.

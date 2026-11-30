@@ -4,6 +4,14 @@ Two kinds of results, kept apart. Only measured values are listed.
 
 ## 1. Reference verification (offline, deterministic)
 
+**Update for 0.4.0-dev (2026-11-30):** 31 tasks (new: `29_generic_pipeline`
+in *generics*, `30_token_budget` in *budgets*, `31_repair_closure_effect` in
+*diagnostics*), 78 cases, **156/156 case runs pass** on the VM and on
+Cranelift machine code (`cargo test -p zal-backend-cranelift --test
+agent_eval`, library path, in-memory journal); the repair task's broken input
+yields the expected `effect` diagnostic and fix hint. The table below is the
+0.3 measurement with the CLI.
+
 Measured 2026-11-30 on the build host (x86_64, 32 cores), debug build of
 `zal` from this commit, `python3 tests/agent-eval/run_eval.py verify`:
 

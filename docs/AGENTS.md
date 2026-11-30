@@ -269,14 +269,20 @@ Messages are copied from `zal check` output, the wording of `compiler/src/check.
 
 1. `module` is the first line, imports follow directly.
 2. Every tool and task called is in `requires` (transitively).
-3. No `requires`, tool call or budget in `fn`.
+3. No `requires`, tool call or `budget { }` clause in `fn`.
 4. Reassigned variables are `let mut`. No `xs[i] = v`.
 5. `?` only inside functions returning `Result` with the same `E`.
 6. Every `match` is exhaustive. Every `map_get`/`get` result is matched.
 7. With checkpoints: every tool call of the workflow sits inside a checkpoint.
 8. Secrets only flow into `Secret<T>` parameters.
 9. Members used from another module are `pub` there; call them as `alias.name`.
-10. Run `zal check file.zal` (or keep `zal lsp` running in the editor).
+10. Closures that call tools are passed where the type says
+    `task(..) -> T requires(tool.x)`; a `fn(..)` closure is pure.
+11. Generic code never uses `+`, `==`, `str` or `match` on a type parameter;
+    take a function parameter for that.
+12. Inner `budget(..)` limits are at most the outer ones; match the
+    `Result<T, BudgetError>`.
+13. Run `zal check file.zal` (or keep `zal lsp` running in the editor).
 
 ## 13. Worked example
 
@@ -342,3 +348,85 @@ workflow w(t: Str) -> Result<Str, Str> requires tool.create_issue {
 - No cycles between modules; no variable may be called like an alias.
 
 Complete: `09_modules/main.zal` with `09_modules/lib/tracker.zal`.
+
+## 15. Generics and closures (0.4)
+
+```zal
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let mut out: List<U> = []
+    for x in xs {
+        out = push(out, f(x))
+    }
+    out
+}
+
+struct Ranked<T> { item: T, score: Int }
+enum Either<L, R> { Left(L), Right(R) }
+
+fn lengths(words: List<Str>) -> List<Int> { map(words, |w| len(w)) }
+fn as_text(xs: List<Int>) -> List<Str> { map<Int, Str>(xs, |x| str(x)) }
+fn make_adder(n: Int) -> fn(Int) -> Int { |x| x + n }
+```
+
+- Type parameters go after the name: `fn f<T>`, `task t<T>`, `struct S<T>`,
+  `type R<T> = { .. }`, `enum E<T>`. Write generic types with their arguments
+  (`Ranked<Str>`, `lib.Box<Int>`); type arguments of calls are inferred, or
+  explicit: `map<Int, Str>(..)`.
+- Inside generic code a value of type `T` can be stored, passed, returned and
+  put in lists, but not added, compared, matched, printed or converted with
+  `str` (it may be a secret). Take a function parameter: `show: fn(T) -> Str`,
+  `same: fn(T, T) -> Bool`.
+- Closures: `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }`, `|| 42`. They
+  capture variables by value when created; assigning to a captured variable
+  is an error (return the new value instead). A declared `fn`/`task` is a
+  value too: `map(xs, double)`, `lib.twice`. Call values like functions:
+  `f(x)`, `make_adder(1)(2)`.
+- Function types: `fn(A) -> R` is pure; `task(A) -> R requires(tool.fetch)`
+  may call `fetch`. A closure gets parameter types and effects from where it
+  is passed (parameter, annotated `let`, return type); without that it is
+  pure. Calling a `task(..)` value needs its effects in your `requires`.
+- Not allowed: `str`/`print`/`==` on function values, function values in
+  record fields, enum payloads, extern or workflow signatures and checkpoint
+  results, `Secret` or function values inside generic record/enum instances
+  (`Box<Secret<Str>>`), `checkpoint` inside a closure.
+- Unannotated closure parameters need context: `let f = |x| x * 2` works
+  (`*` fixes `Int`), `let g = |h| h(1)` does not (annotate `h: fn(Int) -> Int`).
+
+Files: `docs/agents-examples/10_generics_closures.zal`.
+
+## 16. Nested budgets: tokens, cost, steps (0.4)
+
+```zal
+workflow article(topic: Str) -> Result<Str, Str>
+    requires tool.llm
+    budget { timeout: 10min, max_tokens: 200_000, max_cost_micros: 5_000_000 }
+{
+    let attempt = budget(max_tokens: 50_000, max_cost_micros: 1_000_000) { draft(topic) }
+    match attempt {
+        Ok(text) => text,
+        Err(e) => match e {
+            BudgetError.Tokens => Err("draft needed too many tokens"),
+            _ => Err("draft stopped by its budget"),
+        },
+    }
+}
+```
+
+- `budget(k: v, ..) { body }` returns `Result<T, BudgetError>`; `BudgetError`
+  is `Timeout | Steps | ToolCalls | Retries | Tokens | Cost`. The body is its
+  own scope like a `checkpoint` body (`return` and `?` leave the body).
+- Keys: `timeout` (duration), `max_steps` (calls + loop iterations),
+  `max_tool_calls`, `max_retries` (repeated `retry` attempts), `max_tokens`,
+  `max_cost_micros` (integer, 1 USD = 1_000_000). `max_parallel` only on a
+  workflow. The workflow `budget { }` accepts the new keys too; crossing one
+  there stops the run.
+- An inner budget can only narrow: usage counts against every enclosing
+  scope. A literal above an enclosing literal is a compile error; so are 0
+  and negative values.
+- Tokens and cost come from the host (`"usage":{"tokens":..,"cost_micros":..}`
+  with each result). Checkpoints remember their usage, so after a crash and
+  resume the budget still counts what the replayed steps spent.
+- In durable workflows `budget(timeout: ..)` must sit inside a checkpoint
+  (like `timeout`); the other limits are fine anywhere.
+
+Files: `docs/agents-examples/11_nested_budget.zal`.

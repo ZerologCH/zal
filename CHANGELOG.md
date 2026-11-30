@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.4.0 — unreleased (0.4.0-dev)
+
+Generics and closures in user code, nested budgets with step, retry, token
+and cost limits, an `unsafe` audit and a fixed timing flake. 0.1–0.3 programs
+compile and run unchanged, with identical IR.
+
+- Generics: type parameters on `fn`, `task`, `workflow`, `struct`/`type` and
+  `enum` (`fn map<T, U>(..)`, `struct Pair<A, B>`, `enum Either<L, R>`), type
+  inference at call sites and in literals, explicit type arguments
+  (`map<Int, Str>(..)`), generic members across modules (`lib.Box<Int>`,
+  `lib.map(..)`). Generic bodies are checked once with abstract type
+  parameters (no operators, patterns, fields or text conversion on them), then
+  monomorphized; instances are plain IR (`map<Int, Str>`, `Pair<Int, Str>`).
+  Diagnostics with the new code `generic` and a fix: wrong type-argument
+  count, operations on type parameters, non-terminating instantiation.
+- Closures and function values: `|x| x + 1`, `|a: Int, b: Int| -> Int { .. }`,
+  `|| ..`, declared functions as values (`map(xs, double)`, `lib.twice`),
+  calls of computed values (`make_adder(1)(2)`). Captures are by value and
+  read-only. Function types `fn(A) -> R` (pure) and
+  `task(A) -> R requires(tool.x)` (effects listed); closures take their
+  effects from the expected type and are pure otherwise, so no closure can
+  hide an effect. Closures are defunctionalized into enums plus static
+  dispatch functions: the VM, Cranelift and the IR verifier need no new
+  mechanism. Diagnostic code `closure`.
+- `Secret<T>` stays sealed through generics and closures: no text
+  conversion/comparison on type parameters, no secrets or function values in
+  generic record/enum instances, function values are opaque (no `str`,
+  `==`, record fields, extern/workflow boundary or checkpoint results), no
+  `checkpoint` inside a closure.
+- Nested budgets: `budget(timeout: .., max_steps: .., max_tool_calls: ..,
+  max_retries: .., max_tokens: .., max_cost_micros: ..) { body }` yields
+  `Result<T, BudgetError>` (`Timeout`, `Steps`, `ToolCalls`, `Retries`,
+  `Tokens`, `Cost`). Usage is charged to every enclosing scope, so inner
+  budgets only narrow; statically wider, zero or negative literals are
+  compile errors with fix hints. Workflow budgets and broker caps accept the
+  new keys. Hosts report tokens and integer micro-unit cost per call (JSONL
+  `"usage"`, `Host::usage`, mock `"usage"`). Checkpoints journal their body's
+  usage and replay charges it again, so accounting survives crash and resume.
+  New IR v3 (`BudgetSpawn`, `BudgetAwait`, `RetryTick`, new `Budget` fields);
+  VM and Cranelift count steps identically (`Stats::steps`).
+- `zal fmt` and `zal lsp`: type parameters, function types, closures,
+  explicit type arguments and budget scopes; hover shows generic signatures
+  and inferred closure/instance types; completion of `BudgetError` variants
+  and of fields of generic records. LSP rename is still open.
+- `unsafe` audit: every crate either forbids `unsafe` or denies it at the
+  root and allows it only on listed items (JIT/FFI boundary, allocators);
+  inventory with reasons in SECURITY.md. The frozen x64 backend is unchanged.
+- Fixed the `parallel_branches_overlap` flake: overlap is now proven by the
+  scheduler's in-flight count (`Stats::max_inflight`) instead of a 120 ms
+  wall-clock bound; the autopar tests use the same deterministic check.
+- Agent eval: 31 tasks (new: generic pipeline, token budget, repair of an
+  effect hidden in a pure closure).
+
 ## 0.3.0 — unreleased (0.3.0-dev)
 
 Modules with namespaces, a language server and agent eval v2. 0.1/0.2
