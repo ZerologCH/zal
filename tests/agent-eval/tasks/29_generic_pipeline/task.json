@@ -1,0 +1,48 @@
+{
+  "id": "29_generic_pipeline",
+  "title": "Generic helpers with closures",
+  "category": "generics",
+  "difficulty": "medium",
+  "prompt": "Write generic `map` and `filter` over `List<T>` taking closures, and use them in `scores(words)`: keep the words longer than 2 characters, map each kept word to its length times 10, and return the sum. Use closures, no loops in `scores` itself.",
+  "interface": "fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U>\nfn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T>\nfn scores(words: List<Str>) -> Int",
+  "cases": [
+    {
+      "name": "mixed words",
+      "entry": "scores",
+      "args": [
+        [
+          "a",
+          "abc",
+          "hello",
+          "no"
+        ]
+      ],
+      "expect": {
+        "result": 80
+      }
+    },
+    {
+      "name": "nothing kept",
+      "entry": "scores",
+      "args": [
+        [
+          "a",
+          "bb"
+        ]
+      ],
+      "expect": {
+        "result": 0
+      }
+    },
+    {
+      "name": "empty",
+      "entry": "scores",
+      "args": [
+        []
+      ],
+      "expect": {
+        "result": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+module eval.generic_pipeline
+
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let mut out: List<U> = []
+    for x in xs {
+        out = push(out, f(x))
+    }
+    out
+}
+
+fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
+    let mut out: List<T> = []
+    for x in xs {
+        if keep(x) {
+            out = push(out, x)
+        }
+    }
+    out
+}
+
+fn sum(xs: List<Int>) -> Int {
+    let mut s = 0
+    for x in xs {
+        s = s + x
+    }
+    s
+}
+
+fn scores(words: List<Str>) -> Int {
+    sum(map(filter(words, |w| len(w) > 2), |w| len(w) * 10))
+}

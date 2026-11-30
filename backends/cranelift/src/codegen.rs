@@ -382,7 +382,8 @@ fn ty_tag(t: &zal_ir::Ty) -> Option<u8> {
         Ty::Record(_) => 8,
         Ty::Option(_) | Ty::Result(..) | Ty::Enum(_) => 9,
         Ty::Task(_) => 10,
-        Ty::Var(_) | Ty::Never | Ty::Secret(_) => return None,
+        // Param/App/Fn are checker-only and never reach the IR.
+        Ty::Var(_) | Ty::Never | Ty::Secret(_) | Ty::Param(_) | Ty::App(..) | Ty::Fn(..) => return None,
     })
 }
 
@@ -1930,6 +1931,7 @@ impl Gen<'_, '_> {
     }
 
     /// Ops with inline data access (addendum v4). `None`: not covered here.
+    #[allow(unsafe_code)]
     fn emit_v4(&mut self, pc: usize) -> Option<bool> {
         let op = self.code[pc];
         Some(match op {

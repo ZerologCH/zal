@@ -1,0 +1,19 @@
+module eval.token_budget
+
+extern tool llm(doc: Str) -> Str
+
+task summarise_all(docs: List<Str>) -> Int requires tool.llm {
+    let mut n = 0
+    for d in docs {
+        llm(d)
+        n = n + 1
+    }
+    n
+}
+
+workflow summarise(docs: List<Str>) -> Result<Int, Str> requires tool.llm {
+    match budget(max_tokens: 1000) { summarise_all(docs) } {
+        Ok(n) => Ok(n),
+        Err(_) => Err("budget"),
+    }
+}

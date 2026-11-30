@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 use zal_ir::{Extern, Program, Ty};
 
+use crate::budget::Usage;
 use crate::value::{from_json, to_json_host, zero, Value};
 
 /// Facts of a durable run, given to the host before anything executes.
@@ -64,6 +65,12 @@ pub trait Host {
     fn call_ctx(&mut self, id: u64, ext: &Extern, args: Vec<Value>, prog: &Program, _ctx: &CallCtx) -> Reply {
         self.call(id, ext, args, prog)
     }
+    /// Tokens and cost the completed call `id` consumed (asked once per
+    /// completed call, IR v3 budgets). An `Err` is a host failure (the run
+    /// traps). The default reports nothing.
+    fn usage(&mut self, _id: u64) -> Result<Usage, String> {
+        Ok(Usage::default())
+    }
 }
 
 pub trait Broker {
@@ -77,7 +84,8 @@ pub trait Broker {
 }
 
 /// Grants from a policy document: `{"grant": ["tool.build", "tool.*"]}`.
-/// Optional `"caps": {"timeout_ms": .., "max_parallel": .., "max_tool_calls": ..}`
+/// Optional `"caps": {"timeout_ms": .., "max_parallel": .., "max_tool_calls": ..,
+/// "max_steps": .., "max_retries": .., "max_tokens": .., "max_cost_micros": ..}`
 /// bounds every run regardless of the program's declared budget.
 pub struct PolicyBroker {
     grants: Vec<String>,
@@ -101,7 +109,11 @@ impl PolicyBroker {
                     "timeout_ms" => caps.timeout_ms = Some(i64::try_from(n).map_err(|_| "policy cap `timeout_ms` too large")?),
                     "max_parallel" => caps.max_parallel = Some(u32::try_from(n).map_err(|_| "policy cap `max_parallel` too large")?),
                     "max_tool_calls" => caps.max_tool_calls = Some(n),
-                    _ => return Err(format!("unknown policy cap `{k}` (timeout_ms, max_parallel, max_tool_calls)")),
+                    "max_steps" => caps.max_steps = Some(n),
+                    "max_retries" => caps.max_retries = Some(n),
+                    "max_tokens" => caps.max_tokens = Some(n),
+                    "max_cost_micros" => caps.max_cost_micros = Some(n),
+                    _ => return Err(format!("unknown policy cap `{k}` (timeout_ms, max_parallel, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros)")),
                 }
             }
         }
@@ -144,6 +156,8 @@ pub struct MockTool {
     pub suffix: Option<String>,
     /// Latency by the first (Str) argument, overriding `latency`.
     pub latency_by_arg0: FxMap<String, Duration>,
+    /// Tokens/cost every call of this tool reports (budget tests).
+    pub usage: Usage,
 }
 
 /// Deterministic in-process host for tests and benchmarks.
@@ -162,6 +176,8 @@ pub struct MockHost {
     /// so benchmarks can prove every implementation did identical work.
     pub checksum_arg: Option<usize>,
     pub checksum: u64,
+    /// Usage of calls not yet asked for by the VM.
+    usages: FxMap<u64, Usage>,
 }
 
 impl MockHost {
@@ -187,6 +203,10 @@ impl MockHost {
                             .and_then(|v| v.as_object())
                             .map(|o| o.iter().filter_map(|(k, v)| v.as_u64().map(|ms| (k.clone(), Duration::from_millis(ms)))).collect())
                             .unwrap_or_default(),
+                        usage: match cfg.get("usage") {
+                            Some(u) => Usage::from_json(u).map_err(|m| format!("mock config `{name}`: {m}"))?,
+                            None => Usage::default(),
+                        },
                     },
                 );
             }
@@ -273,6 +293,9 @@ impl Host for MockHost {
             (Some(t), _) => t.latency,
             _ => Duration::ZERO,
         };
+        if let Some(t) = cfg.filter(|t| !t.usage.is_zero()) {
+            self.usages.insert(id, t.usage);
+        }
         let r = Self::produce(&mut self.calls, cfg, ext, args, prog);
         if latency.is_zero() {
             return Reply::Done(r);
@@ -326,6 +349,11 @@ impl Host for MockHost {
     fn cancel(&mut self, id: u64) {
         // Cancelled results are dropped when their timer comes due.
         self.results.remove(&id);
+        self.usages.remove(&id);
+    }
+
+    fn usage(&mut self, id: u64) -> Result<Usage, String> {
+        Ok(self.usages.remove(&id).unwrap_or_default())
     }
 }
 
@@ -335,7 +363,8 @@ impl Host for MockHost {
 ///
 /// Request:  `{"id":1,"tool":"build","effect":"tool.build","args":{"repo":"x"}}`
 /// Cancel:   `{"id":1,"cancel":true}`
-/// Response: `{"id":1,"ok":<value>}` or `{"id":1,"error":"<infrastructure failure>"}`
+/// Response: `{"id":1,"ok":<value>}` or `{"id":1,"error":"<infrastructure failure>"}`;
+/// a response may report `"usage":{"tokens":N,"cost_micros":M}` (IR v3 budgets).
 ///
 /// Protocol v2 (durable runs): first `{"hello":{"protocol":2,"run_id":"r1",
 /// "resume":true,"completed":["build#0"]}}`, answered by
@@ -347,6 +376,7 @@ pub struct JsonlHost {
     rx: Receiver<String>,
     pending: HashMap<u64, Ty>,
     cancelled: HashSet<u64>,
+    usages: HashMap<u64, Result<Usage, String>>,
     /// How long `start_run` waits for the v2 hello.
     pub hello_timeout: Duration,
 }
@@ -371,7 +401,7 @@ impl JsonlHost {
                 }
             }
         });
-        Ok(JsonlHost { child, stdin, rx, pending: HashMap::new(), cancelled: HashSet::new(), hello_timeout: Duration::from_secs(10) })
+        Ok(JsonlHost { child, stdin, rx, pending: HashMap::new(), cancelled: HashSet::new(), usages: HashMap::new(), hello_timeout: Duration::from_secs(10) })
     }
 
     fn send(&mut self, req: &J, id: u64, ext: &Extern) -> Reply {
@@ -401,6 +431,9 @@ impl JsonlHost {
             };
             if let Some(e) = j.get("error") {
                 return Ok(Some((id, Err(e.as_str().unwrap_or("host error").to_string()))));
+            }
+            if let Some(u) = j.get("usage") {
+                self.usages.insert(id, Usage::from_json(u).map_err(|m| format!("host reported invalid usage: {m}")));
             }
             Ok(Some(match j.get("ok") {
                 Some(v) => (id, from_json(v, &ty, prog)),
@@ -471,7 +504,12 @@ impl Host for JsonlHost {
         out
     }
 
+    fn usage(&mut self, id: u64) -> Result<Usage, String> {
+        self.usages.remove(&id).unwrap_or(Ok(Usage::default()))
+    }
+
     fn cancel(&mut self, id: u64) {
+        self.usages.remove(&id);
         if self.pending.remove(&id).is_some() {
             self.cancelled.insert(id);
         }

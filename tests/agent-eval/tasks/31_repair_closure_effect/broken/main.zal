@@ -1,0 +1,20 @@
+module eval.closure_effect
+
+extern tool fetch(u: Str) -> Result<Str, Str>
+
+task each(xs: List<Str>, f: fn(Str) -> Result<Str, Str>) -> Int requires tool.fetch {
+    let mut n = 0
+    for x in xs {
+        match f(x) {
+            Ok(v) => {
+                n = n + len(v)
+            },
+            Err(_) => {},
+        }
+    }
+    n
+}
+
+task total(xs: List<Str>) -> Int requires tool.fetch {
+    each(xs, |u| fetch(u))
+}

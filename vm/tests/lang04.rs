@@ -1,0 +1,575 @@
+// ZAL 0.4 language tests: generics, closures, nested and token/cost budgets.
+// (Plain comments: backends/cranelift/tests/lang04_cranelift.rs includes this
+// file inside a module and shadows `Vm` with a Cranelift-backed wrapper, so
+// every test here is also a VM-vs-Cranelift parity test.)
+
+use std::time::Duration;
+
+use zal_vm::host::{MockHost, MockTool, PolicyBroker};
+#[allow(unused_imports)]
+use zal_vm::*;
+
+fn compile(src: &str) -> zal_ir::Program {
+    zal_compiler::compile_source(src, "test.zal").unwrap_or_else(|ds| panic!("{}", ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")))
+}
+
+fn compile_err(src: &str) -> String {
+    match zal_compiler::compile_source(src, "test.zal") {
+        Ok(_) => panic!("compiled but should not:\n{src}"),
+        Err(ds) => ds.iter().map(|d| d.msg.clone()).collect::<Vec<_>>().join(" | "),
+    }
+}
+
+fn grants(g: &[&str]) -> PolicyBroker {
+    PolicyBroker::new(g.iter().map(|x| x.to_string()).collect())
+}
+
+fn mock(tools: &[(&str, MockTool)]) -> MockHost {
+    let mut h = MockHost::default();
+    h.record = true;
+    for (n, t) in tools {
+        h.tools.insert(n.to_string(), t.clone());
+    }
+    h
+}
+
+fn int(v: &Value) -> i64 {
+    match v {
+        Value::Int(n) => *n,
+        v => panic!("expected Int, got {v}"),
+    }
+}
+
+fn run_int(src: &str, entry: &str, args: Vec<Value>, host: MockHost, g: &[&str]) -> i64 {
+    let p = compile(src);
+    let mut vm = Vm::new(&p, host, grants(g));
+    int(&vm.run(entry, args).unwrap_or_else(|e| panic!("{e}")))
+}
+
+fn usage(tokens: u64, cost_micros: u64) -> MockTool {
+    MockTool { result: Some(serde_json::json!("answer")), usage: Usage { tokens, cost_micros, ..Usage::default() }, ..Default::default() }
+}
+
+// ---------------------------------------------------------------- generics
+
+const HOF: &str = r#"
+module t
+struct Pair<A, B> { first: A, second: B }
+enum Either<L, R> { Left(L), Right(R) }
+
+fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {
+    let mut out: List<U> = []
+    for x in xs { out = push(out, f(x)) }
+    out
+}
+fn filter<T>(xs: List<T>, keep: fn(T) -> Bool) -> List<T> {
+    let mut out: List<T> = []
+    for x in xs {
+        if keep(x) { out = push(out, x) }
+    }
+    out
+}
+fn fold<T, A>(xs: List<T>, init: A, step: fn(A, T) -> A) -> A {
+    let mut acc = init
+    for x in xs { acc = step(acc, x) }
+    acc
+}
+fn compose<A, B, C>(f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C { |x| g(f(x)) }
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { Pair { first: p.second, second: p.first } }
+fn either_len(e: Either<Str, List<Int>>) -> Int {
+    match e {
+        Either.Left(s) => len(s),
+        Either.Right(xs) => len(xs),
+    }
+}
+fn double(x: Int) -> Int { x * 2 }
+fn make_adder(n: Int) -> fn(Int) -> Int { |x| x + n }
+
+fn main() -> Int {
+    let xs = range(10)
+    let ys = map(xs, |x| x * x)
+    let evens = filter(ys, |x| x % 2 == 0)
+    let sum = fold(evens, 0, |a, x| a + x)
+    let f = compose(double, make_adder(3))
+    let p = swap(Pair { first: 1, second: "a" })
+    let strs = map<Int, Str>(xs, |x| str(x))
+    sum + f(10) + len(p.first) + either_len(Either.Left("abc")) + either_len(Either.Right([1, 2])) + len(strs)
+}
+"#;
+
+#[test]
+fn generics_and_higher_order_functions() {
+    // 120 (even squares) + 23 (2*10+3) + 1 + 3 + 2 + 10
+    assert_eq!(run_int(HOF, "main", vec![], MockHost::default(), &[]), 159);
+}
+
+#[test]
+fn generic_programs_stay_ir_v1_and_monomorphize() {
+    let p = compile(HOF);
+    assert_eq!(p.ir_version, 1, "generics and closures need no IR support");
+    assert!(p.function("map<Int, Int>").is_some() && p.function("map<Int, Str>").is_some());
+    assert!(p.function("map").is_none(), "generic templates are not emitted");
+    assert!(p.record("Pair<Int, Str>").is_some() && p.record("Pair<Str, Int>").is_some());
+    assert!(p.enum_def("Either<Str, List<Int>>").is_some());
+    assert!(p.functions.iter().any(|f| f.name == "$apply[fn(Int) -> Int]"));
+    p.verify().unwrap();
+}
+
+#[test]
+fn generic_recursion_and_explicit_type_arguments() {
+    let src = r#"
+module t
+enum Tree<T> { Leaf, Node((Tree<T>, T, Tree<T>)) }
+fn insert(t: Tree<Int>, v: Int) -> Tree<Int> {
+    match t {
+        Tree.Leaf => Tree.Node((Tree.Leaf, v, Tree.Leaf)),
+        Tree.Node(n) => if v < n.1 { Tree.Node((insert(n.0, v), n.1, n.2)) } else { Tree.Node((n.0, n.1, insert(n.2, v))) },
+    }
+}
+fn walk<T>(t: Tree<T>, acc: List<T>) -> List<T> {
+    match t {
+        Tree.Leaf => acc,
+        Tree.Node(n) => walk(n.2, push(walk(n.0, acc), n.1)),
+    }
+}
+fn first<T>(xs: List<T>, fallback: T) -> T {
+    match get(xs, 0) {
+        Some(x) => x,
+        None => fallback,
+    }
+}
+fn main() -> Int {
+    let mut t: Tree<Int> = Tree.Leaf
+    for v in [5, 2, 8, 1, 9] { t = insert(t, v) }
+    let sorted = walk(t, [])
+    sorted[0] * 10000 + sorted[4] * 1000 + first<Int>([], 7) * 10 + len(first<Str>(["xy"], ""))
+}
+"#;
+    assert_eq!(run_int(src, "main", vec![], MockHost::default(), &[]), 10000 + 9000 + 70 + 2);
+}
+
+#[test]
+fn generic_diagnostics_have_codes_and_fix_hints() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("module t\nfn add<T>(a: T, b: T) -> T { a + b }", "type parameter `T`", "f: fn(T, T) -> T"),
+        ("module t\nfn show<T>(x: T) -> Str { str(x) }", "type parameter", "show: fn(T) -> Str"),
+        ("module t\nfn same<T>(a: T, b: T) -> Bool { a == b }", "type parameter `T`", "fn(T, T)"),
+        ("module t\nfn id<T>(x: T) -> T { x }\nfn f() -> Int { id<Int, Str>(1) }", "takes 1 type argument(s), got 2", "id<T>"),
+        ("module t\nstruct Box<T> { v: T }\nfn f(b: Box) -> Int { 1 }", "takes 1 type argument(s), got 0", "Box<T>"),
+        ("module t\nfn f() -> Int { len<Int>([]) }", "is not generic", "remove `<..>`"),
+        ("module t\nfn grow<T>(x: T) -> Int { grow(Some(x)) }\nfn f() -> Int { grow(1) }", "does not terminate", "larger type argument"),
+    ];
+    for (src, msg, fix) in cases {
+        let m = zal_compiler::parse_source(src, "t.zal").unwrap();
+        let err = compile_err(src);
+        assert!(err.contains(msg), "{src}\n  want: {msg}\n  got:  {err}");
+        let d = zal_compiler::Diag { file: "t.zal".into(), line: 1, col: 0, msg: err.split(" | ").next().unwrap().into() };
+        assert_eq!(zal_compiler::hints::code(&d.msg), "generic", "{}", d.msg);
+        let hint = zal_compiler::hints::hint(&d, &[m]).unwrap_or_default();
+        assert!(hint.contains(fix), "{src}\n  hint: {hint}");
+    }
+}
+
+// ---------------------------------------------------------------- closures
+
+#[test]
+fn closures_capture_by_value() {
+    let src = r#"
+module t
+fn main() -> Int {
+    let mut base = 10
+    let add = |x: Int| -> Int { x + base }
+    base = 1000
+    let fs = [add, |x| x * 2, add]
+    let mut total = 0
+    for f in fs { total = total + f(1) }
+    total + (|a: Int, b: Int| a - b)(9, 4)
+}
+"#;
+    // The closure saw base = 10 when it was created: 11 + 2 + 11 + 5.
+    assert_eq!(run_int(src, "main", vec![], MockHost::default(), &[]), 29);
+}
+
+#[test]
+fn closures_cannot_assign_captured_variables() {
+    let e = compile_err("module t\nfn f() -> Int {\n    let mut n = 0\n    let inc = || { n = n + 1\n n }\n    inc()\n}");
+    assert!(e.contains("cannot assign to `n`") && e.contains("closures capture variables by value"), "{e}");
+}
+
+#[test]
+fn effectful_closures_need_an_effectful_function_type() {
+    let src = r#"
+module t
+extern tool fetch(u: Str) -> Result<Str, Str>
+task each(xs: List<Str>, f: task(Str) -> Result<Str, Str> requires(tool.fetch)) -> Int requires tool.fetch {
+    let mut n = 0
+    for x in xs {
+        match f(x) {
+            Ok(v) => { n = n + len(v) },
+            Err(_) => {},
+        }
+    }
+    n
+}
+task main() -> Int requires tool.fetch {
+    each(["a", "bb"], |u| fetch(u))
+}
+"#;
+    let h = mock(&[("fetch", MockTool { echo: true, ..Default::default() })]);
+    assert_eq!(run_int(src, "main", vec![], h, &["tool.fetch"]), 3);
+
+    // A pure function type: the closure may not hide the tool call.
+    let pure = "module t\nextern tool fetch(u: Str) -> Result<Str, Str>\nfn each(f: fn(Str) -> Result<Str, Str>) -> Int { 0 }\ntask main() -> Int requires tool.fetch { each(|u| fetch(u)) }";
+    let e = compile_err(pure);
+    assert!(e.contains("needs capability `tool.fetch`") && e.contains("requires(tool.fetch)"), "{e}");
+    // Calling an effectful function value needs the effect at the call site.
+    let caller = "module t\ntask run(f: task(Str) -> Str requires(tool.x)) -> Str { f(\"a\") }";
+    assert!(compile_err(caller).contains("needs capability `tool.x`"));
+    // Function types must agree on effects.
+    let mismatch = "module t\nextern tool x(a: Str) -> Str\ntask g(a: Str) -> Str requires tool.x { x(a) }\nfn h(f: fn(Str) -> Str) -> Int { 0 }\nfn k() -> Int { h(g) }";
+    assert!(compile_err(mismatch).contains("needs capability `tool.x`, but the expected function type"));
+}
+
+#[test]
+fn function_values_are_opaque() {
+    let cases: &[(&str, &str)] = &[
+        ("module t\nfn f() -> Str { str(|x: Int| x) }", "cannot turn a function value into text"),
+        ("module t\nfn f() -> Bool { let a = |x: Int| x\n a == a }", "cannot use function values"),
+        ("module t\nstruct S { f: fn(Int) -> Int }", "cannot hold a function value"),
+        ("module t\nstruct Box<T> { v: T }\nfn f() -> Int { let b = Box { v: |x: Int| x }\n 1 }", "cannot hold a function value"),
+        ("module t\nworkflow w(f: fn(Int) -> Int) -> Int { 1 }", "cannot take or return a function value"),
+        ("module t\nextern tool t(f: fn(Int) -> Int) -> Int", "cannot take or return a function value"),
+        ("module t\ntask f() -> Int { let g = checkpoint \"c\" { |x: Int| x }\n 1 }", "cannot return a function value"),
+        ("module t\ntask f() -> Int { let g = || checkpoint \"c\" { 1 }\n g() }", "not allowed inside a closure"),
+        ("module t\nextern tool t(a: Int) -> Int\nfn f() -> Int { let g = t\n 1 }", "cannot be used as a value"),
+        ("module t\nfn f(g: Int) -> Int { g(1) }", "is not a function"),
+        ("module t\nfn f() -> Int { let g = |h| h(1)\n 1 }", "cannot infer the function type"),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}\n  want: {want}\n  got:  {e}");
+    }
+}
+
+#[test]
+fn closures_and_generics_keep_secrets_sealed() {
+    let leaks: &[(&str, &str)] = &[
+        // Through a generic function: `str` on T is refused for every T.
+        ("module t\nextern secret key() -> Secret<Str>\nfn show<T>(x: T) -> Str { str(x) }\ntask f() -> Str requires secret.key { show(key()) }", "type parameter"),
+        // Through a generic struct or enum: instances cannot hold secrets.
+        ("module t\nextern secret key() -> Secret<Str>\nstruct Box<T> { v: T }\ntask f() -> Int requires secret.key { let b = Box { v: key() }\n 1 }", "cannot hold a secret"),
+        ("module t\nextern secret key() -> Secret<Str>\nenum Opt<T> { No, Yes(T) }\ntask f() -> Int requires secret.key { let b = Opt.Yes(key())\n 1 }", "cannot hold a secret"),
+        ("module t\nstruct Box<T> { v: T }\nfn f(b: Box<Secret<Str>>) -> Int { 1 }", "cannot hold a secret"),
+        // Through a closure parameter: the concrete type is checked in the body.
+        ("module t\nextern secret key() -> Secret<Str>\nfn apply<T>(x: T, f: fn(T) -> Str) -> Str { f(x) }\ntask f() -> Str requires secret.key { apply(key(), |s| str(s)) }", "would reveal a secret"),
+        // A closure that captured a secret is as opaque as the secret.
+        ("module t\nextern secret key() -> Secret<Str>\ntask f() -> Str requires secret.key { let k = key()\n let g = || k\n str(g) }", "function value"),
+        ("module t\nextern secret key() -> Secret<Str>\nfn id<T>(x: T) -> T { x }\nworkflow w() -> Secret<Str> requires secret.key { id(key()) }", "cannot return a secret"),
+    ];
+    for (src, want) in leaks {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}\n  want: {want}\n  got:  {e}");
+    }
+    // Allowed: secrets pass through generic code and closures to a tool
+    // parameter declared Secret<T>, and stay redacted everywhere else.
+    let src = r#"
+module t
+extern secret api_key() -> Secret<Str>
+extern tool call(key: Secret<Str>, body: Str) -> Result<Str, Str>
+fn id<T>(x: T) -> T { x }
+task each(xs: List<Str>, send: task(Str) -> Result<Str, Str> requires(tool.call)) -> Int requires tool.call {
+    let mut ok = 0
+    for x in xs {
+        match send(x) {
+            Ok(_) => { ok = ok + 1 },
+            Err(_) => {},
+        }
+    }
+    ok
+}
+task main() -> Int requires secret.api_key, tool.call {
+    let k = id(api_key())
+    each(["a", "b"], |b| call(k, b))
+}
+"#;
+    let p = compile(src);
+    assert_eq!(p.ir_version, 2);
+    let mut h = mock(&[("call", MockTool { echo: true, echo_arg: 1, ..Default::default() })]);
+    h.tools.insert("api_key".into(), MockTool { result: Some(serde_json::json!("s3cr3t")), ..Default::default() });
+    let mut vm = Vm::new(&p, h, grants(&["secret.api_key", "tool.call"]));
+    assert_eq!(int(&vm.run("main", vec![]).unwrap()), 2);
+    // The tool saw the key in clear (that is the point) ...
+    assert_eq!(vm.host.arg_log.iter().filter(|a| a["key"] == "s3cr3t").count(), 2);
+    assert!(!vm.output.iter().any(|o| o.contains("s3cr3t")));
+}
+
+#[test]
+fn closures_across_modules_and_generic_members() {
+    let dir = std::env::temp_dir().join(format!("zal-w3-mod-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.zal"),
+        "module lib\npub struct Box<T> { v: T }\npub fn map<T, U>(b: Box<T>, f: fn(T) -> U) -> Box<U> { Box { v: f(b.v) } }\npub fn twice(x: Int) -> Int { x * 2 }\nfn hidden(x: Int) -> Int { x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.zal"),
+        "module app\nimport \"lib.zal\" as lib\nfn main() -> Int {\n    let b: lib.Box<Int> = lib.Box { v: 20 }\n    let c = lib.map(b, lib.twice)\n    let d = lib.map(c, |x| str(x))\n    c.v + len(d.v)\n}\n",
+    )
+    .unwrap();
+    let r = zal_compiler::compile_file(&dir.join("main.zal"), &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = r.unwrap_or_else(|ds| panic!("{}", ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")));
+    let mut vm = Vm::new(&p, MockHost::default(), grants(&[]));
+    assert_eq!(int(&vm.run("main", vec![]).unwrap()), 42);
+}
+
+// ---------------------------------------------------------------- budgets
+
+const BUDGETS: &str = r#"
+module t
+extern tool ask(q: Str) -> Str
+extern tool flaky(x: Int) -> Result<Int, Str>
+
+fn code(e: BudgetError) -> Int {
+    match e {
+        BudgetError.Timeout => -1,
+        BudgetError.Steps => -2,
+        BudgetError.ToolCalls => -3,
+        BudgetError.Retries => -4,
+        BudgetError.Tokens => -5,
+        BudgetError.Cost => -6,
+    }
+}
+fn spin(n: Int) -> Int {
+    let mut i = 0
+    while i < n { i = i + 1 }
+    i
+}
+fn steps(n: Int) -> Int {
+    let r = budget(max_steps: 10000) { spin(n) }
+    match r {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task asks(n: Int) -> Int requires tool.ask {
+    let mut i = 0
+    while i < n {
+        ask("q")
+        i = i + 1
+    }
+    i
+}
+task calls(n: Int) -> Int requires tool.ask {
+    match budget(max_tool_calls: 3) { asks(n) } {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task tokens(n: Int) -> Int requires tool.ask {
+    match budget(max_tokens: 100) { asks(n) } {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task cost(n: Int) -> Int requires tool.ask {
+    match budget(max_cost_micros: 2500) { asks(n) } {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task nested_inner_fails() -> Int requires tool.ask {
+    let outer = budget(max_tokens: 100) {
+        let inner = budget(max_tokens: 50) { asks(2) }
+        match inner {
+            Ok(v) => v,
+            Err(e) => code(e) * 10,
+        }
+    }
+    match outer {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task nested_outer_fails() -> Int requires tool.ask {
+    let outer = budget(max_tokens: 60) {
+        let inner = budget(max_steps: 1000000) { asks(2) }
+        match inner {
+            Ok(v) => v,
+            Err(e) => code(e) * 10,
+        }
+    }
+    match outer {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+task retries() -> Int requires tool.flaky {
+    match budget(max_retries: 2) { retry(5) { flaky(1) } } {
+        Ok(x) => match x {
+            Ok(v) => v,
+            Err(_) => -100,
+        },
+        Err(e) => code(e),
+    }
+}
+task slow() -> Int {
+    match budget(timeout: 50ms) {
+        sleep(5s)
+        1
+    } {
+        Ok(v) => v,
+        Err(e) => code(e),
+    }
+}
+workflow capped() -> Int requires tool.ask budget { max_tokens: 50 } { asks(3) }
+"#;
+
+fn budget_host() -> MockHost {
+    mock(&[("ask", usage(40, 1000)), ("flaky", MockTool { echo: true, fail_first: 4, ..Default::default() })])
+}
+
+fn budget_run(entry: &str, args: Vec<Value>) -> (Result<Value, String>, Vec<String>) {
+    let p = compile(BUDGETS);
+    let mut vm = Vm::new(&p, budget_host(), grants(&["tool.ask", "tool.flaky"]));
+    let r = vm.run(entry, args).map_err(|e| e.msg);
+    let log = vm.host.log.clone();
+    (r, log)
+}
+
+#[test]
+fn nested_budgets_are_ir_v3() {
+    let p = compile(BUDGETS);
+    assert_eq!(p.ir_version, 3);
+    assert_eq!(p.v3_feature(), Some("nested budget"));
+    assert!(p.enum_def("BudgetError").is_some());
+    // Programs without the new budgets keep their version.
+    assert_eq!(compile("module t\nfn f() -> Int { 1 }").ir_version, 1);
+}
+
+#[test]
+fn step_budget() {
+    assert_eq!(budget_run("steps", vec![Value::Int(100)]).0.unwrap(), Value::Int(100));
+    assert_eq!(budget_run("steps", vec![Value::Int(1_000_000)]).0.unwrap(), Value::Int(-2));
+}
+
+#[test]
+fn tool_call_budget_stops_before_the_call() {
+    assert_eq!(budget_run("calls", vec![Value::Int(3)]).0.unwrap(), Value::Int(3));
+    let (r, log) = budget_run("calls", vec![Value::Int(10)]);
+    assert_eq!(r.unwrap(), Value::Int(-3));
+    assert_eq!(log.len(), 3, "the call over the limit must not reach the host");
+}
+
+#[test]
+fn token_and_cost_budgets_count_host_usage() {
+    assert_eq!(budget_run("tokens", vec![Value::Int(2)]).0.unwrap(), Value::Int(2));
+    let (r, log) = budget_run("tokens", vec![Value::Int(10)]);
+    assert_eq!(r.unwrap(), Value::Int(-5));
+    assert_eq!(log.len(), 3, "the third answer crosses 100 tokens");
+    assert_eq!(budget_run("cost", vec![Value::Int(2)]).0.unwrap(), Value::Int(2));
+    assert_eq!(budget_run("cost", vec![Value::Int(3)]).0.unwrap(), Value::Int(-6));
+}
+
+#[test]
+fn inner_budgets_only_narrow() {
+    assert_eq!(budget_run("nested_inner_fails", vec![]).0.unwrap(), Value::Int(-50));
+    assert_eq!(budget_run("nested_outer_fails", vec![]).0.unwrap(), Value::Int(-5));
+}
+
+#[test]
+fn retry_and_timeout_budgets() {
+    assert_eq!(budget_run("retries", vec![]).0.unwrap(), Value::Int(-4));
+    let t = std::time::Instant::now();
+    assert_eq!(budget_run("slow", vec![]).0.unwrap(), Value::Int(-1));
+    assert!(t.elapsed() < Duration::from_secs(4), "the scope's sleep was not cancelled");
+}
+
+#[test]
+fn workflow_token_budget_traps_the_run() {
+    let (r, _) = budget_run("capped", vec![]);
+    assert_eq!(r.unwrap_err(), "budget exceeded: more than 50 tokens");
+}
+
+#[test]
+fn host_caps_tighten_token_budgets() {
+    let p = compile(BUDGETS);
+    let mut broker = grants(&["tool.ask"]);
+    broker.caps.max_tokens = Some(10);
+    let mut vm = Vm::new(&p, budget_host(), broker);
+    assert_eq!(vm.run("capped", vec![]).unwrap_err().msg, "budget exceeded: more than 10 tokens");
+}
+
+#[test]
+fn budget_diagnostics() {
+    let cases: &[(&str, &str)] = &[
+        ("module t\nfn f() -> Int { match budget(max_tokens: 100) { budget(max_tokens: 500) { 1 } } { Ok(_) => 1, Err(_) => 0 } }", "inner budget `max_tokens: 500` exceeds the enclosing budget `max_tokens: 100`"),
+        ("module t\nworkflow w() -> Int budget { max_steps: 10 } { match budget(max_steps: 20) { 1 } { Ok(v) => v, Err(_) => 0 } }", "exceeds the enclosing budget `max_steps: 10`"),
+        ("module t\nfn f() -> Int { match budget(max_tokens: -5) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal, got -5"),
+        ("module t\nfn f() -> Int { match budget(max_tokens: 0) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal, got 0"),
+        ("module t\nfn f() -> Int { match budget(max_parallel: 2) { 1 } { Ok(v) => v, Err(_) => 0 } }", "only allowed on a workflow"),
+        ("module t\nfn f() -> Int { match budget(max_cost: 2) { 1 } { Ok(v) => v, Err(_) => 0 } }", "unknown budget key `max_cost`"),
+        ("module t\nfn f(n: Int) -> Int { match budget(max_tokens: n) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal"),
+    ];
+    for (src, want) in cases {
+        let e = compile_err(src);
+        assert!(e.contains(want), "{src}\n  want: {want}\n  got:  {e}");
+    }
+    let m = zal_compiler::parse_source(cases[0].0, "t.zal").unwrap();
+    let msg = compile_err(cases[0].0);
+    let d = zal_compiler::Diag { file: "t.zal".into(), line: 2, col: 0, msg };
+    assert_eq!(zal_compiler::hints::code(&d.msg), "budget");
+    assert!(zal_compiler::hints::hint(&d, &[m]).unwrap_or_default().contains("use at most 100"));
+}
+
+#[test]
+fn budget_accounting_survives_checkpoint_and_resume() {
+    // Each step asks once (40 tokens). The run crashes in step 3; on resume
+    // steps 1-2 are replayed from the journal and charged again, so the
+    // scope fails at the same point it would have without the crash.
+    let src = r#"
+module t
+extern tool ask(q: Str) -> Str
+extern tool ping(n: Int) -> Int
+task work() -> Int requires tool.ask, tool.ping {
+    let a = checkpoint "s1" { ask("a")
+ 1 }
+    let b = checkpoint "s2" { ask("b")
+ 2 }
+    let c = checkpoint "s3" { ping(3) }
+    let d = checkpoint "s4" { ask("d")
+ 4 }
+    a + b + c + d
+}
+workflow w() -> Int requires tool.ask, tool.ping {
+    match budget(max_tokens: 100) { work() } {
+        Ok(v) => v,
+        Err(e) => match e {
+            BudgetError.Tokens => -5,
+            _ => -9,
+        },
+    }
+}
+"#;
+    let p = compile(src);
+    let store = InMemoryJournalStore::new();
+    let host = || mock(&[("ask", usage(40, 0)), ("ping", MockTool { echo: true, crash_first: 1, ..Default::default() })]);
+    let mut vm = Vm::new(&p, host(), grants(&["tool.ask", "tool.ping"]));
+    vm.set_journal("r1", Box::new(store.clone())).unwrap();
+    assert!(vm.run("w", vec![]).unwrap_err().msg.contains("mock crash"));
+    let mut s = store.clone();
+    let entries = s.list("r1").unwrap();
+    let s1 = entries.iter().find(|(k, _)| k.ends_with("s1#0")).expect("s1 journaled");
+    let u = Usage::from_json(s1.1.usage.as_ref().expect("usage journaled")).unwrap();
+    assert_eq!((u.tokens, u.tool_calls), (40, 1));
+    assert!(u.steps > 0);
+    // Resume: ping works now; s4's 40 tokens would make 120 > 100.
+    let mut h = host();
+    h.tools.get_mut("ping").unwrap().crash_first = 0;
+    let mut vm = Vm::new(&p, h, grants(&["tool.ask", "tool.ping"]));
+    vm.set_journal("r1", Box::new(store.clone())).unwrap();
+    assert_eq!(int(&vm.run("w", vec![]).unwrap()), -5);
+    assert_eq!(vm.stats.replayed, 2);
+    assert_eq!(vm.host.log, ["ping", "ask"], "replayed steps did not run again");
+}

@@ -1,0 +1,5 @@
+// expect-error: calling `fetch` needs capability `tool.fetch`; the closure's function type does not allow it
+module t
+extern tool fetch(u: Str) -> Str
+fn each(xs: List<Str>, f: fn(Str) -> Str) -> Int { len(xs) }
+task main() -> Int requires tool.fetch { each(["a"], |u| fetch(u)) }

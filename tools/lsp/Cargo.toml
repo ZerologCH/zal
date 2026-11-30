@@ -15,4 +15,5 @@ path = "src/main.rs"
 
 [dependencies]
 zal-compiler = { path = "../../compiler" }
+zal-ir = { path = "../../ir" }
 serde_json.workspace = true

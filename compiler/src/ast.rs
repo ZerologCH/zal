@@ -39,8 +39,9 @@ impl Use {
 #[derive(Clone, Debug)]
 pub enum Item {
     /// `public`: declared `pub` (visible through path imports, ZAL 0.3).
-    Record { name: String, fields: Vec<(String, TypeExpr)>, line: u32, public: bool },
-    Enum { name: String, variants: Vec<(String, Option<TypeExpr>)>, line: u32, public: bool },
+    /// `tparams`: type parameters (`struct Box<T> { .. }`, ZAL 0.4).
+    Record { name: String, tparams: Vec<String>, fields: Vec<(String, TypeExpr)>, line: u32, public: bool },
+    Enum { name: String, tparams: Vec<String>, variants: Vec<(String, Option<TypeExpr>)>, line: u32, public: bool },
     /// `readonly`: no observable side effects; may run concurrently and out of order.
     Extern { kind: String, name: String, params: Vec<(String, TypeExpr)>, ret: TypeExpr, readonly: bool, line: u32, public: bool },
     Func(FuncDecl),
@@ -80,6 +81,8 @@ pub enum FuncKind {
 pub struct FuncDecl {
     pub kind: FuncKind,
     pub name: String,
+    /// Type parameters (`fn map<T, U>(..)`, ZAL 0.4); empty for ordinary functions.
+    pub tparams: Vec<String>,
     pub params: Vec<(String, TypeExpr)>,
     pub ret: Option<TypeExpr>,
     pub requires: Vec<String>,
@@ -94,6 +97,48 @@ pub enum TypeExpr {
     /// A qualified name keeps its dot: `http.Response`.
     Name(String, Vec<TypeExpr>, u32),
     Tuple(Vec<TypeExpr>, u32),
+    /// Function type (ZAL 0.4): `fn(Int) -> Int` is pure,
+    /// `task(Str) -> Str requires(tool.build)` may use the listed effects.
+    Fn { params: Vec<TypeExpr>, ret: Option<Box<TypeExpr>>, effects: Vec<String>, line: u32 },
+}
+
+impl std::fmt::Display for TypeExpr {
+    /// Source form, as `zal fmt` writes it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |ts: &[TypeExpr]| ts.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        match self {
+            TypeExpr::Name(n, args, _) if args.is_empty() => write!(f, "{n}"),
+            TypeExpr::Name(n, args, _) => write!(f, "{n}<{}>", list(args)),
+            TypeExpr::Tuple(ts, _) => write!(f, "({})", list(ts)),
+            TypeExpr::Fn { params, ret, effects, .. } => {
+                write!(f, "{}({})", if effects.is_empty() { "fn" } else { "task" }, list(params))?;
+                if let Some(r) = ret {
+                    write!(f, " -> {r}")?;
+                }
+                if !effects.is_empty() {
+                    write!(f, " requires({})", effects.join(", "))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `<T, U>` after a declaration name (empty without type parameters).
+pub fn tparams_text(tparams: &[String]) -> String {
+    if tparams.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", tparams.join(", "))
+    }
+}
+
+impl TypeExpr {
+    pub fn line(&self) -> u32 {
+        match self {
+            TypeExpr::Name(_, _, l) | TypeExpr::Tuple(_, l) | TypeExpr::Fn { line: l, .. } => *l,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +206,8 @@ pub enum ExprKind {
     Var(String),
     /// `Enum.Variant` without payload.
     Path(Vec<String>),
-    Call { path: Vec<String>, args: Vec<Expr> },
+    /// `targs`: explicit type arguments (`map<Int, Str>(xs, f)`), usually empty.
+    Call { path: Vec<String>, targs: Vec<TypeExpr>, args: Vec<Expr> },
     Field(Box<Expr>, String),
     TupleIdx(Box<Expr>, u16),
     Index(Box<Expr>, Box<Expr>),
@@ -183,4 +229,11 @@ pub enum ExprKind {
     Await(Box<Expr>),
     /// `checkpoint "name" { body }`: durable step (SPEC §11).
     Checkpoint { name: String, body: Block },
+    /// Closure (ZAL 0.4): `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }`.
+    Lambda { params: Vec<(String, Option<TypeExpr>)>, ret: Option<TypeExpr>, body: Box<Expr> },
+    /// Call of a computed function value: `compose(f, g)(x)`, `(pick(k))(v)`.
+    Apply { callee: Box<Expr>, args: Vec<Expr> },
+    /// Nested budget scope (ZAL 0.4): `budget(max_tokens: 5000) { body }`
+    /// has the type `Result<T, BudgetError>`.
+    Budget { limits: Vec<(String, Expr)>, body: Block },
 }

@@ -291,6 +291,11 @@ struct Scope<'l> {
     aliases: HashMap<String, usize>,
     file: String,
     errors: Vec<Diag>,
+    /// Type parameters of the declaration being resolved (never renamed).
+    tparams: HashSet<String>,
+    /// Local bindings in scope (a local shadows a function of the same name
+    /// when it is used as a value).
+    locals: Vec<HashSet<String>>,
 }
 
 impl Loaded {
@@ -323,7 +328,7 @@ pub fn resolve(l: &Loaded) -> Result<Resolved, Vec<Diag>> {
         return Err(errors);
     }
     for (ui, u) in l.units.iter().enumerate() {
-        let mut sc = Scope { loaded: l, unit: ui, decls: all_decls.clone(), names: HashMap::new(), aliases: HashMap::new(), file: u.ast.file.clone(), errors: vec![] };
+        let mut sc = Scope { loaded: l, unit: ui, decls: all_decls.clone(), names: HashMap::new(), aliases: HashMap::new(), file: u.ast.file.clone(), errors: vec![], tparams: HashSet::new(), locals: vec![] };
         sc.build();
         let mut m = u.ast.clone();
         sc.module(&mut m);
@@ -448,15 +453,19 @@ impl Scope<'_> {
         let global = self.loaded.units[self.unit].global;
         let modname = m.name.clone();
         for it in &mut m.items {
+            self.tparams.clear();
+            self.locals = vec![HashSet::new()];
             match it {
-                Item::Record { name, fields, .. } => {
+                Item::Record { name, tparams, fields, .. } => {
                     *name = self.name(name);
+                    self.tparams = tparams.iter().cloned().collect();
                     for (_, t) in fields {
                         self.ty(t);
                     }
                 }
-                Item::Enum { name, variants, .. } => {
+                Item::Enum { name, tparams, variants, .. } => {
                     *name = self.name(name);
+                    self.tparams = tparams.iter().cloned().collect();
                     for (_, t) in variants.iter_mut() {
                         if let Some(t) = t {
                             self.ty(t);
@@ -478,8 +487,10 @@ impl Scope<'_> {
                     } else {
                         f.name = format!("{prefix}{}", f.name);
                     }
-                    for (_, t) in &mut f.params {
+                    self.tparams = f.tparams.iter().cloned().collect();
+                    for (n, t) in &mut f.params {
                         self.ty(t);
+                        self.bind(n);
                     }
                     if let Some(t) = &mut f.ret {
                         self.ty(t);
@@ -496,31 +507,54 @@ impl Scope<'_> {
     fn ty(&mut self, t: &mut TypeExpr) {
         match t {
             TypeExpr::Name(n, args, line) => {
-                *n = self.qualified(n, *line);
+                if !(args.is_empty() && self.tparams.contains(n.as_str())) {
+                    *n = self.qualified(n, *line);
+                }
                 for a in args {
                     self.ty(a);
                 }
             }
             TypeExpr::Tuple(ts, _) => ts.iter_mut().for_each(|t| self.ty(t)),
+            TypeExpr::Fn { params, ret, .. } => {
+                params.iter_mut().for_each(|t| self.ty(t));
+                if let Some(r) = ret {
+                    self.ty(r);
+                }
+            }
         }
     }
 
+    fn bind(&mut self, n: &str) {
+        if let Some(s) = self.locals.last_mut() {
+            s.insert(n.to_string());
+        }
+    }
+
+    fn is_local(&self, n: &str) -> bool {
+        self.locals.iter().any(|s| s.contains(n))
+    }
+
     fn block(&mut self, b: &mut Block) {
+        self.locals.push(HashSet::new());
         for s in &mut b.stmts {
             self.stmt(s);
         }
         if let Some(t) = &mut b.tail {
             self.expr(t);
         }
+        self.locals.pop();
     }
 
     fn stmt(&mut self, s: &mut Stmt) {
         match s {
-            Stmt::Let { ty, value, .. } => {
+            Stmt::Let { names, ty, value, .. } => {
                 if let Some(t) = ty {
                     self.ty(t);
                 }
                 self.expr(value);
+                for n in names.iter() {
+                    self.bind(n);
+                }
             }
             Stmt::Assign { value, .. } => self.expr(value),
             Stmt::Expr(e) => self.expr(e),
@@ -529,9 +563,11 @@ impl Scope<'_> {
                 self.expr(cond);
                 self.block(body);
             }
-            Stmt::For { iter, body, .. } => {
+            Stmt::For { var, iter, body, .. } => {
                 self.expr(iter);
+                self.locals.push(HashSet::from([var.clone()]));
                 self.block(body);
+                self.locals.pop();
             }
             Stmt::Ensure { cond, err, .. } | Stmt::Assert { cond, msg: err, .. } => {
                 self.expr(cond);
@@ -547,10 +583,12 @@ impl Scope<'_> {
         if aliased {
             let t = self.aliases[&p[0]];
             let (a, member) = (p[0].clone(), p[1].clone());
+            let is_fn = matches!(self.decls[t].get(&member), Some((DeclKind::Func, _, _)));
             if let Some(m) = self.member(t, &a, &member, line, 0) {
                 let rest: Vec<String> = p[2..].to_vec();
                 *p = std::iter::once(m).chain(rest).collect();
-                if p.len() == 1 && !call {
+                // `alias.f` without a call is a function value (ZAL 0.4).
+                if p.len() == 1 && !call && !is_fn {
                     self.errors.push(Diag { file: self.file.clone(), line, col: 0, msg: format!("`{a}.{member}` is not a value; call it, or name a variant (`{a}.{member}.Variant`)") });
                 }
             }
@@ -562,9 +600,42 @@ impl Scope<'_> {
     fn expr(&mut self, e: &mut Expr) {
         let line = e.line;
         match &mut e.kind {
-            ExprKind::Call { path, args } => {
-                self.path(path, line, true);
+            ExprKind::Call { path, targs, args } => {
+                // A local function value called by name keeps its name.
+                if !(path.len() == 1 && self.is_local(&path[0])) {
+                    self.path(path, line, true);
+                }
+                targs.iter_mut().for_each(|t| self.ty(t));
                 args.iter_mut().for_each(|a| self.expr(a));
+            }
+            ExprKind::Var(n) => {
+                // A declared function used as a value (`map(xs, double)`).
+                if !self.is_local(n) && n != "None" {
+                    *n = self.name(n);
+                }
+            }
+            ExprKind::Lambda { params, ret, body } => {
+                let mut scope = HashSet::new();
+                for (n, t) in params.iter_mut() {
+                    if let Some(t) = t {
+                        self.ty(t);
+                    }
+                    scope.insert(n.clone());
+                }
+                if let Some(r) = ret {
+                    self.ty(r);
+                }
+                self.locals.push(scope);
+                self.expr(body);
+                self.locals.pop();
+            }
+            ExprKind::Apply { callee, args } => {
+                self.expr(callee);
+                args.iter_mut().for_each(|a| self.expr(a));
+            }
+            ExprKind::Budget { limits, body } => {
+                limits.iter_mut().for_each(|(_, e)| self.expr(e));
+                self.block(body);
             }
             ExprKind::Path(p) => self.path(p, line, false),
             ExprKind::Record { name, fields } => {
@@ -587,12 +658,24 @@ impl Scope<'_> {
             ExprKind::Match { scrut, arms } => {
                 self.expr(scrut);
                 for (p, a) in arms {
-                    if let Pattern::Variant { path, .. } = p {
-                        if path.len() >= 2 {
-                            self.path(path, line, false);
+                    let mut scope = HashSet::new();
+                    match p {
+                        Pattern::Variant { path, bind } => {
+                            if path.len() >= 2 {
+                                self.path(path, line, false);
+                            }
+                            if let Some(b) = bind {
+                                scope.insert(b.clone());
+                            }
                         }
+                        Pattern::Bind(b) => {
+                            scope.insert(b.clone());
+                        }
+                        _ => {}
                     }
+                    self.locals.push(scope);
                     self.expr(a);
+                    self.locals.pop();
                 }
             }
             ExprKind::Block(b) => self.block(b),
@@ -609,7 +692,7 @@ impl Scope<'_> {
                 self.block(body);
             }
             ExprKind::Checkpoint { body, .. } => self.block(body),
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Dur(_) | ExprKind::Unit | ExprKind::Var(_) => {}
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Dur(_) | ExprKind::Unit => {}
         }
     }
 }

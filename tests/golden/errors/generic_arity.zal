@@ -1,0 +1,4 @@
+// expect-error: `pick` takes 1 type argument(s), got 2
+module t
+fn pick<T>(xs: List<T>, d: T) -> T { d }
+fn f() -> Int { pick<Int, Str>([1], 0) }

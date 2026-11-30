@@ -79,7 +79,7 @@ fn run_case(p: &zal_ir::Program, case: &J, cranelift: bool) -> Result<(), String
 fn all_reference_solutions_pass_on_vm_and_cranelift() {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(tasks_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("task.json").is_file()).collect();
     dirs.sort();
-    assert_eq!(dirs.len(), 28, "the eval has 28 tasks");
+    assert_eq!(dirs.len(), 31, "the eval has 31 tasks");
     let mut problems = vec![];
     let mut runs = 0;
     for d in &dirs {
@@ -121,5 +121,5 @@ fn all_reference_solutions_pass_on_vm_and_cranelift() {
         }
     }
     assert!(problems.is_empty(), "{} of {runs} case runs or checks failed:\n{}", problems.len(), problems.join("\n"));
-    eprintln!("agent eval: 28 tasks, {runs} case runs on VM and Cranelift");
+    eprintln!("agent eval: 31 tasks, {runs} case runs on VM and Cranelift");
 }

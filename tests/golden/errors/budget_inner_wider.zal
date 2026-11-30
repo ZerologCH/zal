@@ -1,0 +1,10 @@
+// expect-error: inner budget `max_tokens: 5000` exceeds the enclosing budget `max_tokens: 1000`
+module t
+extern tool ask(q: Str) -> Str
+workflow w() -> Int requires tool.ask budget { max_tokens: 1000 } {
+    let r = budget(max_tokens: 5000) { ask("x") }
+    match r {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
+}

@@ -198,22 +198,25 @@ impl<'a> Parser<'a> {
         let line = self.line();
         match self.peek().clone() {
             // `struct Name { a: T }` is another spelling of `type Name = { a: T }`.
-            Tok::Ident(w) if w == "struct" && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::Sym("{")) => {
+            Tok::Ident(w) if w == "struct" && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::Sym("{" | "<")) => {
                 self.bump();
                 let name = self.ident()?;
+                let tparams = self.tparams()?;
                 let fields = self.record_fields()?;
-                Ok(Item::Record { name, fields, line, public: false })
+                Ok(Item::Record { name, tparams, fields, line, public: false })
             }
             Tok::Kw("type") => {
                 self.bump();
                 let name = self.ident()?;
+                let tparams = self.tparams()?;
                 self.expect_sym("=")?;
                 let fields = self.record_fields()?;
-                Ok(Item::Record { name, fields, line, public: false })
+                Ok(Item::Record { name, tparams, fields, line, public: false })
             }
             Tok::Kw("enum") => {
                 self.bump();
                 let name = self.ident()?;
+                let tparams = self.tparams()?;
                 self.expect_sym("{")?;
                 let mut variants = Vec::new();
                 while !self.is_sym("}") {
@@ -231,7 +234,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect_sym("}")?;
-                Ok(Item::Enum { name, variants, line, public: false })
+                Ok(Item::Enum { name, tparams, variants, line, public: false })
             }
             Tok::Kw("extern") => {
                 self.bump();
@@ -255,9 +258,14 @@ impl<'a> Parser<'a> {
                     _ => FuncKind::Workflow,
                 };
                 let name = self.ident()?;
+                let tparams = self.tparams()?;
                 let params = self.params()?;
                 let ret = if self.eat_sym("->") { Some(self.ty()?) } else { None };
-                self.func_rest(kind, name, params, ret, line)
+                let mut item = self.func_rest(kind, name, params, ret, line)?;
+                if let Item::Func(f) = &mut item {
+                    f.tparams = tparams;
+                }
+                Ok(item)
             }
             // `test` is contextual so tools may be called `test`.
             Tok::Ident(t) if t == "test" && matches!(self.peek_at(1), Tok::Str(_)) => {
@@ -301,14 +309,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.eat_kw("requires") {
                 loop {
-                    let mut e = self.ident()?;
-                    self.expect_sym(".")?;
-                    if self.eat_sym("*") {
-                        e.push_str(".*");
-                    } else {
-                        e.push('.');
-                        e.push_str(&self.ident()?);
-                    }
+                    let e = self.effect()?;
                     requires.push(e);
                     if !self.eat_sym(",") {
                         break;
@@ -330,7 +331,40 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
-        Ok(Item::Func(FuncDecl { kind, name, params, ret, requires, budget, body, line, public: false }))
+        Ok(Item::Func(FuncDecl { kind, name, tparams: vec![], params, ret, requires, budget, body, line, public: false }))
+    }
+
+    /// Optional type parameters after a declaration name: `<T, U>`.
+    fn tparams(&mut self) -> PResult<Vec<String>> {
+        let mut out = Vec::new();
+        if !self.eat_sym("<") {
+            return Ok(out);
+        }
+        loop {
+            let n = self.ident()?;
+            if out.contains(&n) {
+                return self.err(format!("type parameter `{n}` is declared twice"));
+            }
+            out.push(n);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(">")?;
+        Ok(out)
+    }
+
+    /// `kind.name` or `kind.*` (an effect in `requires` or a function type).
+    fn effect(&mut self) -> PResult<String> {
+        let mut e = self.ident()?;
+        self.expect_sym(".")?;
+        if self.eat_sym("*") {
+            e.push_str(".*");
+        } else {
+            e.push('.');
+            e.push_str(&self.ident()?);
+        }
+        Ok(e)
     }
 
     fn params(&mut self) -> PResult<Vec<(String, TypeExpr)>> {
@@ -355,6 +389,38 @@ impl<'a> Parser<'a> {
 
     fn ty_inner(&mut self) -> PResult<TypeExpr> {
         let line = self.line();
+        // Function types: `fn(A, B) -> R` (pure) and
+        // `task(A) -> R requires(tool.x, net.*)` (may use those effects).
+        if matches!(self.peek(), Tok::Kw("fn" | "task")) && matches!(self.peek_at(1), Tok::Sym("(")) {
+            let task = self.is_kw("task");
+            self.bump();
+            self.bump();
+            let mut params = Vec::new();
+            while !self.is_sym(")") {
+                params.push(self.ty()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            let ret = if self.eat_sym("->") { Some(Box::new(self.ty()?)) } else { None };
+            let mut effects = Vec::new();
+            if self.is_kw("requires") && matches!(self.peek_at(1), Tok::Sym("(")) {
+                if !task {
+                    return self.err("a pure `fn(..)` type cannot list effects; write `task(..) -> T requires(..)`");
+                }
+                self.bump();
+                self.bump();
+                while !self.is_sym(")") {
+                    effects.push(self.effect()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+            }
+            return Ok(TypeExpr::Fn { params, ret, effects, line });
+        }
         if self.eat_sym("(") {
             let mut ts = Vec::new();
             while !self.is_sym(")") {
@@ -584,6 +650,10 @@ impl<'a> Parser<'a> {
                 let idx = self.expr()?;
                 self.expect_sym("]")?;
                 e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(idx)), line };
+            } else if self.is_sym("(") && !self.nl_before() {
+                // A call of a computed function value: `make(1)(2)`, `(f)(x)`.
+                let args = self.args()?;
+                e = Expr { kind: ExprKind::Apply { callee: Box::new(e), args }, line };
             } else {
                 break;
             }
@@ -764,9 +834,10 @@ impl<'a> Parser<'a> {
                     self.bump();
                     path.push(self.ident()?);
                 }
+                let targs = if self.is_sym("<") && !self.nl_before() { self.explicit_targs() } else { vec![] };
                 if self.is_sym("(") && !self.nl_before() {
                     let args = self.args()?;
-                    ExprKind::Call { path, args }
+                    ExprKind::Call { path, targs, args }
                 } else if self.is_sym("{")
                     && !self.no_record
                     && path.len() == if qualified { 2 } else { 1 }
@@ -794,9 +865,96 @@ impl<'a> Parser<'a> {
                     ExprKind::Var(path.remove(0))
                 }
             }
+            // Closures: `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }`, `|| 42`.
+            Tok::Sym("|" | "||") => {
+                let mut params = Vec::new();
+                if self.bump() == Tok::Sym("|") {
+                    while !self.is_sym("|") {
+                        let n = self.ident()?;
+                        self.not_alias(&n)?;
+                        if params.iter().any(|(p, _): &(String, Option<TypeExpr>)| *p == n) {
+                            return self.err(format!("closure parameter `{n}` is declared twice"));
+                        }
+                        let t = if self.eat_sym(":") { Some(self.ty()?) } else { None };
+                        params.push((n, t));
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym("|")?;
+                }
+                let ret = if self.eat_sym("->") {
+                    let t = self.ty()?;
+                    if !self.is_sym("{") {
+                        return self.err("a closure with a declared return type needs a block body: `|x: Int| -> Int { x + 1 }`");
+                    }
+                    Some(t)
+                } else {
+                    None
+                };
+                let saved = self.no_record;
+                self.no_record = false;
+                let body = self.expr();
+                self.no_record = saved;
+                ExprKind::Lambda { params, ret, body: Box::new(body?) }
+            }
+            // Nested budget scope: `budget(max_tokens: 5000, timeout: 30s) { .. }`.
+            Tok::Kw("budget") if matches!(self.peek_at(1), Tok::Sym("(")) => {
+                self.bump();
+                self.bump();
+                let mut limits = Vec::new();
+                while !self.is_sym(")") {
+                    let k = if self.eat_kw("timeout") { "timeout".to_string() } else { self.ident()? };
+                    self.expect_sym(":")?;
+                    limits.push((k, self.expr()?));
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                ExprKind::Budget { limits, body: self.block()? }
+            }
             t => return self.err(format!("expected an expression, found {}", describe(&t))),
         };
         Ok(Expr { kind, line })
+    }
+
+    /// Explicit type arguments of a call, `name<Int, Str>(..)`, tried
+    /// speculatively: anything else (`a < b`) restores the position and
+    /// returns no arguments. Each argument must look like a type (capitalized
+    /// name, tuple or function type) so comparisons of lowercase variables
+    /// never parse as type arguments.
+    fn explicit_targs(&mut self) -> Vec<TypeExpr> {
+        let (pos, depth) = (self.pos, self.depth);
+        let looks_like_type = |t: &Tok| match t {
+            Tok::Ident(n) => n.starts_with(char::is_uppercase),
+            Tok::Sym("(") | Tok::Kw("fn" | "task") => true,
+            _ => false,
+        };
+        let mut out = Vec::new();
+        let ok = (|| {
+            self.bump();
+            loop {
+                if !looks_like_type(self.peek()) {
+                    return false;
+                }
+                match self.ty() {
+                    Ok(t) => out.push(t),
+                    Err(_) => return false,
+                }
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.eat_sym(">") && self.is_sym("(") && !self.nl_before()
+        })();
+        if ok {
+            out
+        } else {
+            self.pos = pos;
+            self.depth = depth;
+            vec![]
+        }
     }
 
     fn if_expr(&mut self) -> PResult<Expr> {

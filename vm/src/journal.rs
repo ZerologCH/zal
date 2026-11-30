@@ -22,6 +22,17 @@ use serde_json::{json, Value as J};
 #[derive(Clone, Debug, PartialEq)]
 pub struct JournalEntry {
     pub value: J,
+    /// Budget usage of the checkpoint body (IR v3 programs only):
+    /// `{"steps":..,"tool_calls":..,"retries":..,"tokens":..,"cost_micros":..}`.
+    /// A replayed checkpoint charges it to the enclosing budgets again, so
+    /// accounting survives a crash and resume.
+    pub usage: Option<J>,
+}
+
+impl JournalEntry {
+    pub fn new(value: J) -> Self {
+        JournalEntry { value, usage: None }
+    }
 }
 
 /// Storage for checkpoint results, keyed by run and step key.
@@ -64,7 +75,7 @@ fn check_rewrite(run_id: &str, key: &str, old: &J, new: &J) -> Result<bool, Stri
 
 #[derive(Default)]
 struct Mem {
-    runs: HashMap<String, Vec<(String, J)>>,
+    runs: HashMap<String, Vec<(String, JournalEntry)>>,
 }
 
 /// Process-local store. Clones share the same data, so a test can hand one
@@ -88,23 +99,23 @@ impl InMemoryJournalStore {
 impl JournalStore for InMemoryJournalStore {
     fn get(&mut self, run_id: &str, key: &str) -> Result<Option<JournalEntry>, String> {
         let m = self.lock();
-        Ok(m.runs.get(run_id).and_then(|es| es.iter().find(|(k, _)| k == key)).map(|(_, v)| JournalEntry { value: v.clone() }))
+        Ok(m.runs.get(run_id).and_then(|es| es.iter().find(|(k, _)| k == key)).map(|(_, v)| v.clone()))
     }
 
     fn put(&mut self, run_id: &str, key: &str, entry: JournalEntry) -> Result<(), String> {
         let mut m = self.lock();
         let es = m.runs.entry(run_id.to_string()).or_default();
         if let Some((_, old)) = es.iter().find(|(k, _)| k == key) {
-            check_rewrite(run_id, key, old, &entry.value)?;
+            check_rewrite(run_id, key, &old.value, &entry.value)?;
             return Ok(());
         }
-        es.push((key.to_string(), entry.value));
+        es.push((key.to_string(), entry));
         Ok(())
     }
 
     fn list(&mut self, run_id: &str) -> Result<Vec<(String, JournalEntry)>, String> {
         let m = self.lock();
-        Ok(m.runs.get(run_id).map(|es| es.iter().map(|(k, v)| (k.clone(), JournalEntry { value: v.clone() })).collect()).unwrap_or_default())
+        Ok(m.runs.get(run_id).map(|es| es.to_vec()).unwrap_or_default())
     }
 }
 
@@ -113,11 +124,12 @@ impl JournalStore for InMemoryJournalStore {
 struct FileRun {
     /// Write order and lookup.
     order: Vec<String>,
-    values: HashMap<String, J>,
+    values: HashMap<String, JournalEntry>,
 }
 
 /// One append-only JSON-lines file per run: `<dir>/<run_id>.jsonl`, one
-/// `{"key": .., "value": ..}` object per line.
+/// `{"key": .., "value": ..}` object per line (plus `"usage"` for checkpoints
+/// of IR v3 programs).
 ///
 /// Crash safety: every `put` appends one complete line with a single write
 /// and `fsync`s the file before returning (and the directory when the file
@@ -169,7 +181,7 @@ impl FileJournalStore {
             let parsed = serde_json::from_str::<J>(line).ok().and_then(|j| {
                 let key = j.get("key")?.as_str()?.to_string();
                 let value = j.get("value")?.clone();
-                Some((key, value))
+                Some((key, JournalEntry { value, usage: j.get("usage").cloned() }))
             });
             match parsed {
                 Some((k, v)) if !(last && !complete) => {
@@ -207,8 +219,11 @@ impl FileJournalStore {
     }
 }
 
-fn line(key: &str, value: &J) -> String {
-    let mut s = json!({ "key": key, "value": value }).to_string();
+fn line(key: &str, e: &JournalEntry) -> String {
+    let mut s = match &e.usage {
+        Some(u) => json!({ "key": key, "value": e.value, "usage": u }).to_string(),
+        None => json!({ "key": key, "value": e.value }).to_string(),
+    };
     s.push('\n');
     s
 }
@@ -224,32 +239,32 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
 
 impl JournalStore for FileJournalStore {
     fn get(&mut self, run_id: &str, key: &str) -> Result<Option<JournalEntry>, String> {
-        Ok(self.run(run_id)?.values.get(key).map(|v| JournalEntry { value: v.clone() }))
+        Ok(self.run(run_id)?.values.get(key).cloned())
     }
 
     fn put(&mut self, run_id: &str, key: &str, entry: JournalEntry) -> Result<(), String> {
         if let Some(old) = self.run(run_id)?.values.get(key) {
-            check_rewrite(run_id, key, old, &entry.value)?;
+            check_rewrite(run_id, key, &old.value, &entry.value)?;
             return Ok(());
         }
         let path = self.path_of(run_id);
         let fresh = !path.exists();
         let io = |e: std::io::Error| format!("journal {}: {e}", path.display());
         let mut f = OpenOptions::new().create(true).append(true).open(&path).map_err(io)?;
-        f.write_all(line(key, &entry.value).as_bytes()).map_err(io)?;
+        f.write_all(line(key, &entry).as_bytes()).map_err(io)?;
         f.sync_data().map_err(io)?;
         if fresh {
             sync_dir(&self.dir)?;
         }
         let run = self.run(run_id)?;
-        run.values.insert(key.to_string(), entry.value);
+        run.values.insert(key.to_string(), entry);
         run.order.push(key.to_string());
         Ok(())
     }
 
     fn list(&mut self, run_id: &str) -> Result<Vec<(String, JournalEntry)>, String> {
         let run = self.run(run_id)?;
-        Ok(run.order.iter().map(|k| (k.clone(), JournalEntry { value: run.values[k].clone() })).collect())
+        Ok(run.order.iter().map(|k| (k.clone(), run.values[k].clone())).collect())
     }
 }
 
@@ -275,10 +290,10 @@ mod tests {
     fn memory_store_shares_data_between_clones_and_refuses_rewrites() {
         let mut a = InMemoryJournalStore::new();
         let mut b = a.clone();
-        a.put("r", "k#0", JournalEntry { value: json!(1) }).unwrap();
-        assert_eq!(b.get("r", "k#0").unwrap(), Some(JournalEntry { value: json!(1) }));
-        b.put("r", "k#0", JournalEntry { value: json!(1) }).unwrap();
-        assert!(b.put("r", "k#0", JournalEntry { value: json!(2) }).is_err());
+        a.put("r", "k#0", JournalEntry::new(json!(1))).unwrap();
+        assert_eq!(b.get("r", "k#0").unwrap(), Some(JournalEntry::new(json!(1))));
+        b.put("r", "k#0", JournalEntry::new(json!(1))).unwrap();
+        assert!(b.put("r", "k#0", JournalEntry::new(json!(2))).is_err());
         assert_eq!(a.list("r").unwrap().len(), 1);
         assert_eq!(a.get("other", "k#0").unwrap(), None);
     }
@@ -287,13 +302,13 @@ mod tests {
     fn file_store_persists_in_order_and_survives_reopen() {
         let d = tmpdir("persist");
         let mut s = FileJournalStore::open(&d).unwrap();
-        s.put("run1", "a#0", JournalEntry { value: json!({"ok": "x"}) }).unwrap();
-        s.put("run1", "b#0", JournalEntry { value: json!([1, 2]) }).unwrap();
+        s.put("run1", "a#0", JournalEntry::new(json!({"ok": "x"}))).unwrap();
+        s.put("run1", "b#0", JournalEntry::new(json!([1, 2]))).unwrap();
         let mut t = FileJournalStore::open(&d).unwrap();
         let keys: Vec<String> = t.list("run1").unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["a#0", "b#0"]);
         assert_eq!(t.get("run1", "b#0").unwrap().unwrap().value, json!([1, 2]));
-        assert!(t.put("run1", "a#0", JournalEntry { value: json!(0) }).is_err());
+        assert!(t.put("run1", "a#0", JournalEntry::new(json!(0))).is_err());
         assert!(t.get("../escape", "a#0").is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -307,7 +322,7 @@ mod tests {
         let mut s = FileJournalStore::open(&d).unwrap();
         assert_eq!(s.list("r").unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"key\":\"a#0\",\"value\":1}\n");
-        s.put("r", "b#0", JournalEntry { value: json!(2) }).unwrap();
+        s.put("r", "b#0", JournalEntry::new(json!(2))).unwrap();
         assert_eq!(FileJournalStore::open(&d).unwrap().list("r").unwrap().len(), 2);
 
         std::fs::write(d.join("bad.jsonl"), "garbage\n{\"key\":\"a#0\",\"value\":1}\n").unwrap();

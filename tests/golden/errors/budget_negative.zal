@@ -1,0 +1,8 @@
+// expect-error: budget `max_cost_micros` needs a positive literal, got -1
+module t
+fn f() -> Int {
+    match budget(max_cost_micros: -1) { 1 } {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}

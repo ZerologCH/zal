@@ -5,15 +5,20 @@
 //! budgets) the host needs to authorize a run *before* executing anything.
 //!
 //! IR v2 is IR v1 plus `checkpoint` (`CkptEnter`/`CkptLeave`) and the opaque
-//! `Secret<T>` type. The compiler writes `ir_version: 1` for every program
-//! that uses neither, so IR files of 0.1 programs stay byte-for-byte v1.
+//! `Secret<T>` type. IR v3 (ZAL 0.4) adds nested budget scopes
+//! (`BudgetSpawn`/`BudgetAwait`), retry metering (`RetryTick`) and the step,
+//! retry, token and cost limits of `Budget`. The compiler writes the lowest
+//! version a program needs, so IR files of 0.1 programs stay byte-for-byte v1.
+//! Generics and closures of ZAL 0.4 need no IR support: the compiler
+//! monomorphizes generic code and turns closures into enum values plus a
+//! dispatch function (defunctionalization), so they run on every backend.
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 
 /// Newest IR version this crate reads and writes.
-pub const IR_VERSION: u32 = 2;
+pub const IR_VERSION: u32 = 3;
 /// Oldest IR version still accepted.
 pub const IR_VERSION_MIN: u32 = 1;
 
@@ -27,7 +32,9 @@ pub enum Const {
 }
 
 /// Types as seen by the checker and by host marshalling.
-/// `Var` only exists during checking of generic builtins and never reaches the IR.
+/// `Var`, `Param`, `App` and `Fn` only exist during checking and never reach
+/// the IR: generic instances become nominal records/enums (`Box<Int>`),
+/// function types become the compiler's closure enums.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int,
@@ -50,6 +57,13 @@ pub enum Ty {
     Var(u32),
     /// Bottom type of `return`, traps and diverging blocks.
     Never,
+    /// Rigid type parameter while a generic body is checked (checker only).
+    Param(String),
+    /// Instance of a generic record or enum, `Box<Int>` (checker only).
+    App(String, Vec<Ty>),
+    /// Function type: parameters, result, effects (sorted; empty = pure).
+    /// Checker only; closures reach the IR as enum values.
+    Fn(Vec<Ty>, Box<Ty>, Vec<String>),
 }
 
 impl Ty {
@@ -60,7 +74,19 @@ impl Ty {
             Ty::Secret(_) => true,
             Ty::List(t) | Ty::Map(t) | Ty::Option(t) | Ty::Task(t) => t.contains_secret(),
             Ty::Result(a, b) => a.contains_secret() || b.contains_secret(),
-            Ty::Tuple(ts) => ts.iter().any(Ty::contains_secret),
+            Ty::Tuple(ts) | Ty::App(_, ts) => ts.iter().any(Ty::contains_secret),
+            _ => false,
+        }
+    }
+
+    /// True when a function value occurs anywhere in this type (checker only:
+    /// a closure may capture a secret, so it is as opaque as one).
+    pub fn contains_fn(&self) -> bool {
+        match self {
+            Ty::Fn(..) => true,
+            Ty::List(t) | Ty::Map(t) | Ty::Option(t) | Ty::Task(t) | Ty::Secret(t) => t.contains_fn(),
+            Ty::Result(a, b) => a.contains_fn() || b.contains_fn(),
+            Ty::Tuple(ts) | Ty::App(_, ts) => ts.iter().any(Ty::contains_fn),
             _ => false,
         }
     }
@@ -71,7 +97,7 @@ impl Ty {
             Ty::Task(_) => true,
             Ty::List(t) | Ty::Map(t) | Ty::Option(t) | Ty::Secret(t) => t.contains_task(),
             Ty::Result(a, b) => a.contains_task() || b.contains_task(),
-            Ty::Tuple(ts) => ts.iter().any(Ty::contains_task),
+            Ty::Tuple(ts) | Ty::App(_, ts) => ts.iter().any(Ty::contains_task),
             _ => false,
         }
     }
@@ -104,6 +130,31 @@ impl std::fmt::Display for Ty {
             Ty::Secret(t) => write!(f, "Secret<{t}>"),
             Ty::Var(v) => write!(f, "?{v}"),
             Ty::Never => write!(f, "Never"),
+            Ty::Param(n) => write!(f, "{n}"),
+            Ty::App(n, ts) => {
+                write!(f, "{n}<")?;
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                write!(f, ">")
+            }
+            Ty::Fn(ps, r, effs) => {
+                write!(f, "{}(", if effs.is_empty() { "fn" } else { "task" })?;
+                for (i, t) in ps.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                write!(f, ") -> {r}")?;
+                if !effs.is_empty() {
+                    write!(f, " requires({})", effs.join(", "))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -250,6 +301,18 @@ pub enum Op {
     /// Pop the body's result and the step key, journal the result under the
     /// key, push the result.
     CkptLeave(u32),
+    // IR v3: nested budgets (SPEC §8).
+    /// Start a child fiber running `fn` (whose `budget` holds the scope's
+    /// limits) with `argc` args in a new budget scope nested in the current
+    /// fiber's scopes; push its Task handle.
+    BudgetSpawn(u32, u16),
+    /// Wait for the budget scope started by `BudgetSpawn` (stack: handle).
+    /// Push `Ok(v)` when its body finished within every limit, `Err(e)` with
+    /// the `BudgetError` variant of the limit it exceeded otherwise (the
+    /// scope's fibers are cancelled).
+    BudgetAwait,
+    /// Count one retry attempt against the fiber's budget scopes.
+    RetryTick,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +330,29 @@ pub struct Budget {
     pub timeout_ms: Option<i64>,
     pub max_parallel: Option<u32>,
     pub max_tool_calls: Option<u64>,
+    /// IR v3: calls plus taken backward jumps (loop iterations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// IR v3: repeated `retry` attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u64>,
+    /// IR v3: tokens reported by host calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// IR v3: cost reported by host calls, in micro-units (1 USD = 1_000_000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<u64>,
 }
+
+impl Budget {
+    /// True when a limit of IR v3 is set.
+    pub fn is_v3(&self) -> bool {
+        self.max_steps.is_some() || self.max_retries.is_some() || self.max_tokens.is_some() || self.max_cost_micros.is_some()
+    }
+}
+
+/// Variants of the built-in enum `BudgetError`, in tag order (IR v3).
+pub const BUDGET_ERRORS: &[&str] = &["Timeout", "Steps", "ToolCalls", "Retries", "Tokens", "Cost"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Function {
@@ -377,9 +462,29 @@ impl Program {
         Ok(p)
     }
 
-    /// The first IR v2 feature this program uses, if any: what a v1-only
-    /// consumer (the frozen x64 backend, an 0.1 VM) cannot run.
+    /// The first feature beyond IR v1 this program uses, if any: what a
+    /// v1-only consumer (the frozen x64 backend, an 0.1 VM) cannot run.
     pub fn v2_feature(&self) -> Option<&'static str> {
+        self.v3_feature().or_else(|| self.v2_only_feature())
+    }
+
+    /// The first IR v3 feature (nested budgets, step/retry/token/cost limits).
+    pub fn v3_feature(&self) -> Option<&'static str> {
+        for f in &self.functions {
+            if f.code.iter().any(|o| matches!(o, Op::BudgetSpawn(..) | Op::BudgetAwait)) {
+                return Some("nested budget");
+            }
+            if f.code.iter().any(|o| matches!(o, Op::RetryTick)) {
+                return Some("retry budget");
+            }
+            if f.budget.as_ref().is_some_and(Budget::is_v3) {
+                return Some("step/retry/token/cost budget");
+            }
+        }
+        None
+    }
+
+    fn v2_only_feature(&self) -> Option<&'static str> {
         let secret = |t: &Ty| t.contains_secret();
         for f in &self.functions {
             if f.code.iter().any(|o| matches!(o, Op::CkptEnter(_) | Op::CkptLeave(_))) {
@@ -397,9 +502,15 @@ impl Program {
         None
     }
 
-    /// The version a program needs: 1 unless it uses an IR v2 feature.
+    /// The version a program needs: 1 unless it uses an IR v2/v3 feature.
     pub fn required_version(&self) -> u32 {
-        if self.v2_feature().is_some() { 2 } else { 1 }
+        if self.v3_feature().is_some() {
+            3
+        } else if self.v2_only_feature().is_some() {
+            2
+        } else {
+            1
+        }
     }
 
     /// Verify every function's bytecode and return its maximum operand-stack
@@ -422,7 +533,10 @@ impl Program {
         if !(IR_VERSION_MIN..=IR_VERSION).contains(&self.ir_version) {
             return Err(format!("IR verify: unsupported ir_version {}", self.ir_version));
         }
-        if let Some(feat) = self.v2_feature().filter(|_| self.ir_version < 2) {
+        if let Some(feat) = self.v3_feature().filter(|_| self.ir_version < 3) {
+            return Err(format!("IR verify: `{feat}` needs ir_version 3, program says {}", self.ir_version));
+        }
+        if let Some(feat) = self.v2_only_feature().filter(|_| self.ir_version < 2) {
             return Err(format!("IR verify: `{feat}` needs ir_version 2, program says {}", self.ir_version));
         }
         // A secret extern hands out a secret: its result must stay opaque
@@ -455,7 +569,7 @@ impl Program {
             for op in &f.code {
                 let need: Vec<&str> = match *op {
                     Op::Extern(e, _) => self.externs.get(e as usize).map(|x| vec![x.effect.as_str()]).unwrap_or_default(),
-                    Op::Call(g, _) | Op::Spawn(g, _) => self.functions.get(g as usize).map(|g| g.effects.iter().map(String::as_str).collect()).unwrap_or_default(),
+                    Op::Call(g, _) | Op::Spawn(g, _) | Op::BudgetSpawn(g, _) => self.functions.get(g as usize).map(|g| g.effects.iter().map(String::as_str).collect()).unwrap_or_default(),
                     _ => continue,
                 };
                 if let Some(e) = need.into_iter().find(|e| !covers(&f.effects, e)) {
@@ -522,6 +636,15 @@ impl Program {
                     Op::JumpIfFalse(_) | Op::JumpIfTrue(_) => (1, 0),
                     Op::JumpIfNotLt(_) => (2, 0),
                     Op::Call(g, argc) | Op::Spawn(g, argc) => { callee(g, argc)?; (argc as u32, 1) }
+                    Op::BudgetSpawn(g, argc) => {
+                        callee(g, argc)?;
+                        if self.functions[g as usize].budget.is_none() {
+                            return Err(err(pc, format!("budget scope body {} has no budget", self.functions[g as usize].name)));
+                        }
+                        (argc as u32, 1)
+                    }
+                    Op::BudgetAwait => (1, 1),
+                    Op::RetryTick => (0, 0),
                     Op::Extern(e, argc) => {
                         let x = self.externs.get(e as usize).ok_or_else(|| err(pc, format!("extern {e} out of range")))?;
                         if x.params.len() != argc as usize { return Err(err(pc, "extern arity".into())); }
@@ -603,7 +726,7 @@ impl Program {
             for (pc, op) in f.code.iter().enumerate() {
                 let extra = match op {
                     Op::Const(c) => format!("  ; {:?}", self.consts[*c as usize]),
-                    Op::Call(t, _) | Op::Spawn(t, _) => {
+                    Op::Call(t, _) | Op::Spawn(t, _) | Op::BudgetSpawn(t, _) => {
                         format!("  ; {}", self.functions[*t as usize].name)
                     }
                     Op::Extern(t, _) => format!("  ; {}", self.externs[*t as usize].name),

@@ -1,0 +1,3 @@
+// expect-error: cannot hold a function value
+module t
+struct Handler { run: fn(Str) -> Str }

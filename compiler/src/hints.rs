@@ -36,6 +36,10 @@ pub fn code(msg: &str) -> &'static str {
         "secret-leak"
     } else if has("is not replay-safe") || has("checkpoint") {
         "durable"
+    } else if has("type parameter") || has("type argument") || has("generic ") || has("instantiat") {
+        "generic"
+    } else if has("closure") || has("function value") || has("function type") || has("is not a function") {
+        "closure"
     } else if has("is pure") {
         "effect"
     } else if has("budget") {
@@ -57,6 +61,14 @@ pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     let m = d.msg.as_str();
     let q = quoted(m);
     let q0 = q.first().map(String::as_str).unwrap_or("");
+    // ZAL 0.4 diagnostics (generics, closures, nested budgets) end in their
+    // fix: "<problem>; <what to do>".
+    if matches!(code(m), "generic" | "closure") || m.starts_with("inner budget") || m.starts_with("a `budget(..)` scope") || m.contains("the closure's function type") {
+        let core = m.split(" (in `").next().unwrap_or(m);
+        if let Some((_, fix)) = core.rsplit_once("; ") {
+            return Some(fix.to_string());
+        }
+    }
 
     if let Some(rest) = m.split_once("; add `requires ").map(|x| x.1) {
         // "calling `x` needs capability `e`; add `requires e` to `f`"
@@ -391,11 +403,7 @@ fn signature(mods: &[Module], name: &str) -> Option<String> {
 }
 
 fn ty(t: &TypeExpr) -> String {
-    match t {
-        TypeExpr::Name(n, a, _) if a.is_empty() => n.clone(),
-        TypeExpr::Name(n, a, _) => format!("{n}<{}>", a.iter().map(ty).collect::<Vec<_>>().join(", ")),
-        TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(ty).collect::<Vec<_>>().join(", ")),
-    }
+    t.to_string()
 }
 
 /// Names visible near the diagnostic: the enclosing function's parameters,

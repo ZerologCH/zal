@@ -93,7 +93,7 @@ pub fn rty(t: &Ty) -> String {
         Ty::Str => "Str".into(),
         Ty::Dur => "Dur".into(),
         // Secret: `generate` refuses IR v2 programs before any type is emitted.
-        Ty::Unit | Ty::Never | Ty::Var(_) | Ty::Secret(_) => "()".into(),
+        Ty::Unit | Ty::Never | Ty::Var(_) | Ty::Secret(_) | Ty::Param(_) | Ty::App(..) | Ty::Fn(..) => "()".into(),
         Ty::List(a) => format!("List<{}>", rty(a)),
         Ty::Map(a) => format!("Map<{}>", rty(a)),
         Ty::Option(a) => format!("Option<{}>", rty(a)),
@@ -179,10 +179,10 @@ impl<'a> Gen<'a> {
             Stmt::Assign { name, value, .. } => {
                 // `x = push(x, ..)` and friends: move x out instead of cloning,
                 // so the container stays uniquely owned (in-place update).
-                if let ExprKind::Call { path, args } = &value.kind {
+                if let ExprKind::Call { path, args, .. } = &value.kind {
                     // `x = set(x, i, push(x[i], v))`: append to the inner list in place.
                     if path.len() == 1 && path[0] == "set" && args.len() == 3 && matches!(&args[0].kind, ExprKind::Var(a) if a == name) {
-                        if let (ExprKind::Var(i1), ExprKind::Call { path: p2, args: a2 }) = (&args[1].kind, &args[2].kind) {
+                        if let (ExprKind::Var(i1), ExprKind::Call { path: p2, args: a2, .. }) = (&args[1].kind, &args[2].kind) {
                             if p2.len() == 1 && p2[0] == "push" && a2.len() == 2 {
                                 if let ExprKind::Index(base, idx) = &a2[0].kind {
                                     let same_base = matches!(&base.kind, ExprKind::Var(b) if b == name);
@@ -299,7 +299,7 @@ impl<'a> Gen<'a> {
                 }
             }
             ExprKind::Path(p) => format!("E_{}::{}", p[0], p[1]),
-            ExprKind::Call { path, args } => self.call(path, args, ty.as_ref())?,
+            ExprKind::Call { path, args, .. } => self.call(path, args, ty.as_ref())?,
             ExprKind::Field(o, f) => format!("{}.f_{f}.clone()", self.place(o)?),
             ExprKind::TupleIdx(o, i) => format!("{}.{i}.clone()", self.place(o)?),
             ExprKind::Index(l, i) => format!("zal_rt::index({}, {})?", self.borrow(l)?, self.expr(i)?),
@@ -365,7 +365,7 @@ impl<'a> Gen<'a> {
                     // A task call with call-free arguments: evaluate the arguments
                     // here and spawn the function's own future (one future type
                     // per function instead of one closure type per branch).
-                    if let ExprKind::Call { path, args } = &x.kind {
+                    if let ExprKind::Call { path, args, .. } = &x.kind {
                         let is_task = path.len() == 1 && matches!(self.funcs.get(&path[0]), Some(FuncKind::Task | FuncKind::Workflow));
                         let mut called = HashSet::new();
                         args.iter().for_each(|a| calls_in_expr(a, &mut called));
@@ -470,6 +470,7 @@ impl<'a> Gen<'a> {
                 format!("({}).wait().await?", self.expr(x)?)
             }
             ExprKind::Checkpoint { .. } => return Err("`checkpoint` needs the VM (`zal run`); `zal native` supports ZAL 0.1 only".into()),
+            ExprKind::Lambda { .. } | ExprKind::Apply { .. } | ExprKind::Budget { .. } => return Err("closures and budget scopes need the VM (`zal run`); `zal native` supports ZAL 0.1 only".into()),
         })
     }
 
@@ -779,7 +780,7 @@ fn calls_in_block(b: &Block, out: &mut HashSet<String>) {
 
 fn calls_in_expr(e: &Expr, out: &mut HashSet<String>) {
     match &e.kind {
-        ExprKind::Call { path, args } => {
+        ExprKind::Call { path, args, .. } => {
             if path.len() == 1 {
                 out.insert(path[0].clone());
             }
@@ -835,6 +836,18 @@ pub fn generate(modules: &[Module], prog: &Program, types: &HashMap<usize, Ty>) 
     // The reference backend is frozen at ZAL 0.1 (IR v1).
     if let Some(feat) = prog.v2_feature() {
         return Err(format!("`zal native` (reference Rust backend) supports ZAL 0.1 only; `{feat}` runs on `zal run` (VM or --backend cranelift)"));
+    }
+    // Generics and closures (ZAL 0.4) compile to IR v1 but need the checker's
+    // monomorphized code; the frozen source-to-Rust backend does not have it.
+    let generic = modules.iter().flat_map(|m| &m.items).any(|it| match it {
+        Item::Func(f) => !f.tparams.is_empty(),
+        Item::Record { tparams, .. } | Item::Enum { tparams, .. } => !tparams.is_empty(),
+        Item::Extern { .. } => false,
+    });
+    let closures = prog.functions.iter().any(|f| f.name.starts_with("$apply["));
+    if generic || closures {
+        let feat = if generic { "generics" } else { "closures" };
+        return Err(format!("`zal native` (reference Rust backend) supports ZAL 0.1 only; `{feat}` run on `zal run` (VM or --backend cranelift)"));
     }
     let mut g = Gen {
         prog,

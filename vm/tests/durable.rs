@@ -266,7 +266,7 @@ fn a_journal_entry_of_the_wrong_type_is_reported_not_trusted() {
     // journal holds a mistyped step result next to a valid header.
     let header = store.get("bad", "$run").unwrap().unwrap();
     store.put("bad2", "$run", header).unwrap();
-    store.put("bad2", "build#0", JournalEntry { value: json!(42) }).unwrap();
+    store.put("bad2", "build#0", JournalEntry::new(json!(42))).unwrap();
     let mut vm = Vm::new(&p, mock(&[]), g());
     vm.set_journal("bad2", Box::new(store.clone())).unwrap();
     let e = vm.run("ship", vec![s("r")]).unwrap_err();

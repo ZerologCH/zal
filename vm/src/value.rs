@@ -362,6 +362,7 @@ fn short(j: &J) -> String {
 ///
 /// # Safety
 /// `src..src+n` are live values that the caller no longer drops.
+#[allow(unsafe_code)]
 pub(crate) unsafe fn rc_slice_take(src: *const Value, n: usize) -> Rc<[Value]> {
     let mut rc = Rc::<[Value]>::new_uninit_slice(n);
     let dst = Rc::get_mut(&mut rc).unwrap_unchecked();

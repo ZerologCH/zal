@@ -5,10 +5,17 @@
 //! often to retry — is ZAL bytecode. Side effects only happen via
 //! `Broker::authorize` + `Host::call`, never inside the VM.
 
+// Unsafe code only in the items marked `#[allow(unsafe_code)]` (SECURITY.md, "Unsafe code").
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)] // JIT/FFI boundary or allocator; inventory in SECURITY.md
 pub mod alloc;
+pub mod budget;
 pub mod host;
 pub mod journal;
+#[allow(unsafe_code)] // JIT/FFI boundary or allocator; inventory in SECURITY.md
 pub mod native;
+#[allow(unsafe_code)] // JIT/FFI boundary or allocator; inventory in SECURITY.md
 mod rt;
 pub mod value;
 
@@ -24,7 +31,10 @@ pub use journal::{FileJournalStore, InMemoryJournalStore, JournalEntry, JournalS
 pub use native::{
     JitModule, NativeBackend, NativeFn, ZalCtx, ZAL_EXIT_CALL, ZAL_EXIT_DONE, ZAL_EXIT_RET, ZAL_EXIT_SUSPEND, ZAL_EXIT_TRAP, ZAL_JUMP,
 };
+pub use budget::Usage;
 pub use value::Value;
+
+use budget::{Meter, MeterKind};
 
 #[derive(Debug, Clone)]
 pub struct RunError {
@@ -53,6 +63,13 @@ pub struct Stats {
     pub replayed: u64,
     /// Checkpoints executed and written to the journal (durable runs).
     pub journaled: u64,
+    /// Calls plus taken backward jumps: the unit of `max_steps`.
+    pub steps: u64,
+    /// Repeated `retry` attempts (IR v3 programs that limit retries).
+    pub retries: u64,
+    /// Tokens and cost reported by host calls.
+    pub tokens: u64,
+    pub cost_micros: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +109,8 @@ struct Fiber {
     deadline: Option<Instant>,
     /// Durable runs only: step-key scopes, innermost last (empty otherwise).
     dscope: Vec<DScope>,
+    /// Budget meters this fiber charges, outermost first (IR v3; empty otherwise).
+    meters: Vec<Rc<Meter>>,
 }
 
 /// Naming state for step keys inside one fiber. The root scope of the entry
@@ -209,6 +228,8 @@ pub struct Vm<'p, H: Host, B: Broker> {
     pub keep_output: bool,
     /// Set by `set_journal`: checkpoints are journaled and replayed.
     durable: Option<Durable>,
+    /// IR v3 program: checkpoint bodies journal their budget usage.
+    metered: bool,
 }
 
 /// Deepest value `str`/`print` format when an allocation guard is installed.
@@ -259,6 +280,7 @@ fn value_height(v: &Value, max_nodes: usize) -> Option<usize> {
 }
 
 /// Move the top `n` stack values into a tuple/record payload (one allocation).
+#[allow(unsafe_code)]
 #[inline]
 fn take_top(stack: &mut Vec<Value>, n: usize) -> Rc<[Value]> {
     let at = stack.len() - n;
@@ -319,6 +341,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             alloc_ok: None,
             keep_output: true,
             durable: None,
+            metered: prog.ir_version >= 3,
         }
     }
 
@@ -354,7 +377,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     d.run_id
                 ))
             }
-            None => d.store.put(&d.run_id, RUN_KEY, JournalEntry { value: me }).map_err(jerr)?,
+            None => d.store.put(&d.run_id, RUN_KEY, JournalEntry::new(me)).map_err(jerr)?,
         }
         let completed: Vec<String> = d.store.list(&d.run_id).map_err(jerr)?.into_iter().map(|(k, _)| k).filter(|k| k != RUN_KEY).collect();
         self.host
@@ -363,8 +386,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     }
 
     /// `CkptEnter`: (replayed value, true) on a journal hit, else (step key, false).
-    fn ckpt_enter(&mut self, fid: u32, name: &Value, body: u32) -> Result<(Value, bool), String> {
-        let Some(d) = self.durable.as_mut() else { return Ok((Value::Unit, false)) };
+    fn ckpt_enter(&mut self, fid: u32, name: &Value, body: u32) -> Result<(Value, bool, Usage), String> {
+        let Some(d) = self.durable.as_mut() else { return Ok((Value::Unit, false, Usage::default())) };
         let Value::Str(name) = name else { return Err("internal: checkpoint name".into()) };
         let f = &mut self.fibers[fid as usize];
         if f.dscope.is_empty() {
@@ -383,11 +406,18 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 let v = value::from_json(&e.value, ty, self.prog)
                     .map_err(|m| format!("journal entry `{key}` does not fit the checkpoint's type `{ty}` ({m}); was the program changed?"))?;
                 self.stats.replayed += 1;
-                Ok((v, true))
+                let used = match &e.usage {
+                    Some(u) => Usage::from_json(u).map_err(|m| format!("journal entry `{key}`: {m}"))?,
+                    None => Usage::default(),
+                };
+                Ok((v, true, used))
             }
             None => {
                 f.dscope.push(DScope::new(key.clone()));
-                Ok((Value::Str(key), false))
+                if self.metered {
+                    f.meters.push(Rc::new(Meter::new(MeterKind::Ckpt, zal_ir::Budget::default(), None)));
+                }
+                Ok((Value::Str(key), false, Usage::default()))
             }
         }
     }
@@ -410,7 +440,13 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         }
         let ty = &self.prog.functions[body as usize].ret;
         let j = value::to_json(v, ty, self.prog);
-        d.store.put(&d.run_id, key, JournalEntry { value: j }).map_err(|m| format!("journal: {m}"))?;
+        let mut entry = JournalEntry::new(j);
+        if self.metered {
+            if let Some(i) = f.meters.iter().rposition(|m| m.kind == MeterKind::Ckpt) {
+                entry.usage = Some(f.meters.remove(i).used.get().to_json());
+            }
+        }
+        d.store.put(&d.run_id, key, entry).map_err(|m| format!("journal: {m}"))?;
         self.stats.journaled += 1;
         Ok(())
     }
@@ -550,6 +586,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.budget.timeout_ms = tighter(self.budget.timeout_ms, caps.timeout_ms);
         self.budget.max_parallel = tighter(self.budget.max_parallel, caps.max_parallel);
         self.budget.max_tool_calls = tighter(self.budget.max_tool_calls, caps.max_tool_calls);
+        self.budget.max_steps = tighter(self.budget.max_steps, caps.max_steps);
+        self.budget.max_retries = tighter(self.budget.max_retries, caps.max_retries);
+        self.budget.max_tokens = tighter(self.budget.max_tokens, caps.max_tokens);
+        self.budget.max_cost_micros = tighter(self.budget.max_cost_micros, caps.max_cost_micros);
         self.deadline = self.budget.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
         if let Some(l) = self.time_limit {
             let d = Instant::now() + l;
@@ -561,6 +601,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.begin_durable(entry, &args, fidx)?;
         self.nfib = 0;
         let root = self.new_fiber(fidx, args);
+        if self.budget.is_v3() {
+            // Step/retry/token/cost limits of the run: crossing one traps.
+            let m = Meter::new(MeterKind::Run, self.budget.clone(), None);
+            self.fibers[root as usize].meters.push(Rc::new(m));
+        }
         let mut turns: u64 = 0;
         loop {
             while let Some(fid) = self.ready.pop_front() {
@@ -635,12 +680,18 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             let Some(fid) = self.calls.remove(&id) else { continue };
             self.inflight -= 1;
             let v = r.map_err(|m| RunError { msg: format!("host failure: {m}"), trace: vec![] })?;
+            let stop = self.account_usage(fid, id)?;
             let f = &mut self.fibers[fid as usize];
             if f.state == State::Waiting && f.wait == Wait::Host(id) {
-                f.stack.push(v);
-                f.wait = Wait::None;
-                f.state = State::Ready;
-                self.ready.push_back(fid);
+                if stop {
+                    // Its budget scope failed: the scope's awaiter cancels it.
+                    f.wait = Wait::None;
+                } else {
+                    f.stack.push(v);
+                    f.wait = Wait::None;
+                    f.state = State::Ready;
+                    self.ready.push_back(fid);
+                }
             }
             self.start_deferred()?;
         }
@@ -669,6 +720,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     }
 
     /// Start a child whose `argc` arguments are the top of `parent`'s stack.
+    #[allow(unsafe_code)]
     fn spawn_from(&mut self, func: u32, parent: &mut Vec<Value>, argc: usize) -> u32 {
         let (mut stack, frames) = self.pool.pop().unwrap_or_default();
         let locals = self.prog.functions[func as usize].locals as usize;
@@ -716,6 +768,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             f.gen = 0;
             f.deadline = None;
             f.dscope.clear();
+            f.meters.clear();
         } else {
             self.fibers.push(Fiber {
                 frames,
@@ -728,6 +781,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 gen: 0,
                 deadline: None,
                 dscope: Vec::new(),
+                meters: Vec::new(),
             });
         }
         self.ready.push_back(id);
@@ -831,6 +885,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 return trap(format!("budget exceeded: more than {max} tool calls"));
             }
         }
+        if !self.fibers[fid as usize].meters.is_empty() && self.charge(fid, Usage { tool_calls: 1, ..Usage::default() })? {
+            // Over a scope's `max_tool_calls`: the call is not made.
+            self.stop_fiber(fid);
+            return Ok(None);
+        }
         self.broker
             .authorize(&ext.effect)
             .map_err(|m| RunError { msg: format!("capability denied for `{}`: {m}", ext.name), trace: vec![] })?;
@@ -844,7 +903,13 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
         };
         match reply {
-            Reply::Done(Ok(v)) => Ok(Some(v)),
+            Reply::Done(Ok(v)) => {
+                if self.account_usage(fid, id)? {
+                    self.stop_fiber(fid);
+                    return Ok(None);
+                }
+                Ok(Some(v))
+            }
             Reply::Done(Err(m)) => trap(format!("host failure in `{}`: {m}", ext.name)),
             Reply::Pending => {
                 self.calls.insert(id, fid);
@@ -856,6 +921,69 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 Ok(None)
             }
         }
+    }
+
+    /// Charge `u` to every meter of fiber `fid` (IR v3). A crossed run limit
+    /// traps; a crossed scope limit fails that scope and wakes its awaiter,
+    /// which cancels the scope's fibers. Returns true when fiber `fid` runs
+    /// in a failed scope and must not continue.
+    fn charge(&mut self, fid: u32, u: Usage) -> Result<bool, RunError> {
+        let f = &self.fibers[fid as usize];
+        if f.meters.is_empty() {
+            return Ok(false);
+        }
+        let meters = f.meters.clone();
+        let mut stop = false;
+        for m in &meters {
+            let mut used = m.used.get();
+            used.add(&u);
+            m.used.set(used);
+            if m.failed.get().is_none() {
+                if let Some(tag) = m.exceeded() {
+                    match m.kind {
+                        MeterKind::Ckpt => {}
+                        MeterKind::Run => return trap(format!("budget exceeded: {}", budget::describe(tag, &m.limits))),
+                        MeterKind::Scope(root) => {
+                            m.failed.set(Some(tag));
+                            let aw = self.fibers[root as usize].awaiters.clone();
+                            for a in aw {
+                                self.wake(a);
+                            }
+                        }
+                    }
+                }
+            }
+            stop |= m.failed.get().is_some();
+        }
+        Ok(stop)
+    }
+
+    /// Park a fiber of a failed budget scope until the scope cancels it.
+    fn stop_fiber(&mut self, fid: u32) {
+        let f = &mut self.fibers[fid as usize];
+        f.state = State::Waiting;
+        f.wait = Wait::None;
+    }
+
+    /// Tokens and cost of the completed host call `id`, charged to `fid`.
+    fn account_usage(&mut self, fid: u32, id: u64) -> Result<bool, RunError> {
+        let u = self.host.usage(id).map_err(|m| RunError { msg: format!("host failure: {m}"), trace: vec![] })?;
+        if u.is_zero() {
+            return Ok(false);
+        }
+        self.stats.tokens = self.stats.tokens.saturating_add(u.tokens);
+        self.stats.cost_micros = self.stats.cost_micros.saturating_add(u.cost_micros);
+        self.charge(fid, Usage { tokens: u.tokens, cost_micros: u.cost_micros, ..Usage::default() })
+    }
+
+    /// Steps counted in a turn's preemption counter, charged when the turn
+    /// ends (or at the slice limit, a checkpoint boundary).
+    fn charge_steps(&mut self, fid: u32, n: u32) -> Result<bool, RunError> {
+        if n == 0 {
+            return Ok(false);
+        }
+        self.stats.steps += n as u64;
+        self.charge(fid, Usage { steps: n as u64, ..Usage::default() })
     }
 
     fn trace_of(&self, frames: &[Frame], pc_now: usize) -> Vec<String> {
@@ -912,14 +1040,21 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
     fn exec_inner(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops_out: &mut u64) -> Result<Step, RunError> {
         let mut ops: u64 = 0;
+        let mut slice = 0;
         let r = if self.native.is_empty() {
-            let mut slice = 0;
             self.exec_loop::<MODE_INTERP>(fid, stack, frames, &mut ops, &mut slice)
         } else {
-            self.exec_mixed(fid, stack, frames, &mut ops)
+            self.exec_mixed(fid, stack, frames, &mut ops, &mut slice)
         };
         *ops_out = ops;
-        r
+        let r = r?;
+        // Steps of this turn not yet charged at a slice limit.
+        if self.charge_steps(fid, slice)? {
+            if let Step::Suspend = r {
+                self.stop_fiber(fid);
+            }
+        }
+        Ok(r)
     }
 
     /// Dispatcher for programs with machine code: runs the top frame natively
@@ -927,7 +1062,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     /// calls and returns across the two until the fiber blocks or finishes.
     /// One session and one context serve the whole turn; native->native
     /// calls and returns go straight from body to body.
-    fn exec_mixed(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops: &mut u64) -> Result<Step, RunError> {
+    #[allow(unsafe_code)]
+    fn exec_mixed(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops: &mut u64, slice_out: &mut u32) -> Result<Step, RunError> {
         let mut sess = rt::Session {
             op: Self::op_entry,
             tick: Self::tick_entry,
@@ -961,9 +1097,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         // after the body returned.
         let r = unsafe { self.exec_mixed_inner(&mut sess, &mut ctx, stack, frames) };
         *ops += sess.ops;
+        *slice_out = ctx.slice;
         r
     }
 
+    #[allow(unsafe_code)]
     unsafe fn exec_mixed_inner(&mut self, sess: &mut rt::Session, ctx: &mut ZalCtx, stack: &mut Vec<Value>, frames: &mut Vec<Frame>) -> Result<Step, RunError> {
         let fid = sess.fid;
         loop {
@@ -1008,6 +1146,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
     /// Slow generic path of `zal_rt_op` for this `Vm<H, B>`: one op through
     /// the interpreter's own code (ops the lean path in `rt` does not cover).
+    #[allow(unsafe_code)]
     unsafe fn op_entry(ctx: *mut ZalCtx, pc: u32) -> u32 {
         let s = &mut *((*ctx).vm as *mut rt::Session);
         let vm = &mut *(s.vm as *mut Self);
@@ -1044,6 +1183,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     /// Spawn/Await/AwaitAll/Extern for native code without setting up the
     /// interpreter loop: the same steps as their `exec_loop` arms. None =
     /// not handled here (other ops, error paths): run `exec_loop` instead.
+    #[allow(unsafe_code)]
     #[inline(always)]
     unsafe fn sched_op(&mut self, s: &mut rt::Session, ctx: *mut ZalCtx, pc: u32, stack: &mut Vec<Value>, frames: &mut [Frame]) -> Option<u32> {
         let fid = s.fid;
@@ -1179,6 +1319,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
     /// Slow part of `zal_rt_tick` (slice limit reached): the interpreter's
     /// deadline check and fair preemption, resuming at `pc`.
+    #[allow(unsafe_code)]
     unsafe fn tick_entry(ctx: *mut ZalCtx, pc: u32) -> u32 {
         let s = &mut *((*ctx).vm as *mut rt::Session);
         let vm = &mut *(s.vm as *mut Self);
@@ -1187,7 +1328,19 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         stack.set_len((*ctx).sp as usize);
         frames.last_mut().unwrap().pc = pc as usize;
         (*ctx).pc = pc;
+        let n = (*ctx).slice;
         (*ctx).slice = 0;
+        match vm.charge_steps(s.fid, n) {
+            Err(e) => {
+                s.err = Some(e);
+                return ZAL_EXIT_TRAP;
+            }
+            Ok(true) => {
+                vm.stop_fiber(s.fid);
+                return ZAL_EXIT_SUSPEND;
+            }
+            Ok(false) => {}
+        }
         if vm.deadline.is_some_and(|d| Instant::now() >= d) {
             s.err = Some(RunError { msg: format!("budget exceeded: timeout of {} ms", vm.budget.timeout_ms.unwrap_or(0)), trace: vec![] });
             return ZAL_EXIT_TRAP;
@@ -1204,6 +1357,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         0
     }
 
+    #[allow(unsafe_code)]
     #[cfg_attr(feature = "profiling", inline(never))]
     fn exec_loop<const MODE: u8>(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops_out: &mut u64, slice_io: &mut u32) -> Result<Step, RunError> {
         let prog = self.prog;
@@ -1221,11 +1375,33 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         macro_rules! save {
             () => {
                 frames.last_mut().unwrap().pc = pc;
+                *slice_io = slice;
             };
+        }
+        // The fiber runs in a failed budget scope: park it for cancellation.
+        macro_rules! stop_here {
+            () => {{
+                save!();
+                self.stop_fiber(fid);
+                return Ok(Step::Suspend);
+            }};
+        }
+        // Charge the steps counted so far (checkpoint boundaries of IR v3
+        // programs, so a checkpoint's journaled usage is exact).
+        macro_rules! flush_steps {
+            () => {{
+                let n = slice;
+                slice = 0;
+                *slice_io = 0;
+                if self.charge_steps(fid, n)? {
+                    stop_here!();
+                }
+            }};
         }
         macro_rules! suspend_here {
             () => {{
                 // Re-execute this op on wake.
+                *slice_io = slice;
                 frames.last_mut().unwrap().pc = pc - 1;
                 let f = &mut self.fibers[fid as usize];
                 f.state = State::Waiting;
@@ -1305,7 +1481,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             () => {
                 slice += 1;
                 if slice >= SLICE {
+                    let n = slice;
                     slice = 0;
+                    if self.charge_steps(fid, n)? {
+                        stop_here!();
+                    }
                     if self.deadline.is_some_and(|d| Instant::now() >= d) {
                         fail!("budget exceeded: timeout of {} ms", self.budget.timeout_ms.unwrap_or(0));
                     }
@@ -1458,7 +1638,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     stack.truncate(base);
                     frames.pop();
                     match frames.last() {
-                        None => return Ok(Step::Finished(v)),
+                        None => {
+                            *slice_io = slice;
+                            return Ok(Step::Finished(v));
+                        }
                         Some(fr) => {
                             let caller = fr.func;
                             func = &prog.functions[caller as usize];
@@ -1744,7 +1927,68 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     if self.durable.is_some() {
                         self.durable_spawn(fid, c);
                     }
+                    if !self.fibers[fid as usize].meters.is_empty() {
+                        let ms = self.fibers[fid as usize].meters.clone();
+                        self.fibers[c as usize].meters = ms;
+                    }
                     push!(Value::Task(c));
+                }
+                Op::BudgetSpawn(fi, argc) => {
+                    let c = self.spawn_from(fi, stack, argc as usize);
+                    self.fibers[fid as usize].children.push(c);
+                    if self.durable.is_some() {
+                        self.durable_spawn(fid, c);
+                    }
+                    let limits = prog.functions[fi as usize].budget.clone().unwrap_or_default();
+                    let deadline = limits.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+                    let mut ms = self.fibers[fid as usize].meters.clone();
+                    ms.push(Rc::new(Meter::new(MeterKind::Scope(c), limits, deadline)));
+                    self.fibers[c as usize].meters = ms;
+                    push!(Value::Task(c));
+                }
+                Op::BudgetAwait => {
+                    if self.fibers[fid as usize].meters.iter().any(|m| m.failed.get().is_some()) {
+                        stop_here!();
+                    }
+                    let c = self.task_of(stack.last().unwrap())?;
+                    // The scope's own meter; checkpoint meters of the scope's fiber may sit above it.
+                    let Some(m) = self.fibers[c as usize].meters.iter().rev().find(|m| m.kind == MeterKind::Scope(c)).cloned() else {
+                        fail!("internal: budget scope without a meter");
+                    };
+                    let st = self.fibers[c as usize].state;
+                    let now = Instant::now();
+                    if m.failed.get().is_none() && st != State::Done && m.deadline.is_some_and(|d| now >= d) {
+                        m.failed.set(Some(0));
+                    }
+                    let f = &mut self.fibers[fid as usize];
+                    if let Some(tag) = m.failed.get() {
+                        f.deadline = None;
+                        f.gen += 1;
+                        self.cancel_tree(c)?;
+                        stack.pop();
+                        push!(Value::Variant(1, Some(Rc::new(Value::Variant(tag, None)))));
+                    } else if st == State::Done {
+                        f.deadline = None;
+                        f.gen += 1;
+                        stack.pop();
+                        let v = self.fibers[c as usize].result.clone().unwrap_or(Value::Unit);
+                        push!(Value::Variant(0, Some(Rc::new(v))));
+                    } else if st == State::Cancelled {
+                        fail!("budget scope was cancelled");
+                    } else {
+                        if let (Some(d), None) = (m.deadline, f.deadline) {
+                            f.deadline = Some(d);
+                            self.timers.push(Reverse((d, fid, f.gen)));
+                        }
+                        self.add_awaiter(c, fid);
+                        suspend_here!();
+                    }
+                }
+                Op::RetryTick => {
+                    self.stats.retries += 1;
+                    if self.charge(fid, Usage { retries: 1, ..Usage::default() })? {
+                        stop_here!();
+                    }
                 }
                 Op::Await => {
                     let c = self.task_of(stack.last().unwrap())?;
@@ -1843,16 +2087,29 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     fail!("{m}");
                 }
                 Op::CkptEnter(g) => {
+                    if self.metered && self.durable.is_some() {
+                        flush_steps!();
+                    }
                     let name = pop!();
                     match self.ckpt_enter(fid, &name, g) {
-                        Ok((v, hit)) => {
+                        Ok((v, hit, used)) => {
                             push!(v);
                             push!(Value::Bool(hit));
+                            // A replayed checkpoint costs what it cost when it ran.
+                            if !used.is_zero() {
+                                self.stats.steps += used.steps;
+                                if self.charge(fid, used)? {
+                                    stop_here!();
+                                }
+                            }
                         }
                         Err(m) => fail!("{m}"),
                     }
                 }
                 Op::CkptLeave(g) => {
+                    if self.metered && self.durable.is_some() {
+                        flush_steps!();
+                    }
                     let v = pop!();
                     let key = pop!();
                     if let Err(m) = self.ckpt_leave(fid, &key, &v, g) {

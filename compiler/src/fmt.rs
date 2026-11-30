@@ -302,6 +302,7 @@ impl Printer {
         match &e.kind {
             ExprKind::Binary(_, l, _) => self.start_expr(l),
             ExprKind::Field(x, _) | ExprKind::TupleIdx(x, _) | ExprKind::Index(x, _) | ExprKind::Try(x) => self.start_expr(x),
+            ExprKind::Apply { callee, .. } => self.start_expr(callee),
             _ => e.line,
         }
     }
@@ -368,7 +369,12 @@ impl Printer {
                 up(self.end_expr(dur));
                 up(self.end_block(body));
             }
-            ExprKind::Checkpoint { body, .. } => up(self.end_block(body)),
+            ExprKind::Checkpoint { body, .. } | ExprKind::Budget { body, .. } => up(self.end_block(body)),
+            ExprKind::Lambda { body, .. } => up(self.end_expr(body)),
+            ExprKind::Apply { callee, args } => {
+                up(self.end_expr(callee));
+                args.iter().for_each(|x| up(self.end_expr(x)));
+            }
             ExprKind::Retry { attempts, backoff, body } => {
                 up(self.end_expr(attempts));
                 if let Some(b) = backoff {
@@ -436,13 +442,13 @@ impl Printer {
 
     fn item(&mut self, it: &Item) {
         match it {
-            Item::Record { name, fields, line, public } => {
+            Item::Record { name, tparams, fields, line, public } => {
                 let items: Vec<String> = fields.iter().map(|(f, t)| format!("{f}: {}", ty_str(t))).collect();
-                self.braced_decl(&format!("{}type {name} = ", vis(*public)), &items, *line);
+                self.braced_decl(&format!("{}type {name}{} = ", vis(*public), tparams_text(tparams)), &items, *line);
             }
-            Item::Enum { name, variants, line, public } => {
+            Item::Enum { name, tparams, variants, line, public } => {
                 let items: Vec<String> = variants.iter().map(|(v, t)| t.as_ref().map_or(v.clone(), |t| format!("{v}({})", ty_str(t)))).collect();
-                self.braced_decl(&format!("{}enum {name} ", vis(*public)), &items, *line);
+                self.braced_decl(&format!("{}enum {name}{} ", vis(*public), tparams_text(tparams)), &items, *line);
             }
             Item::Extern { kind, name, params, ret, readonly, line, public } => {
                 let mut tail = format!(" -> {}", ty_str(ret));
@@ -522,7 +528,7 @@ impl Printer {
                     FuncKind::Task => "task",
                     _ => "workflow",
                 };
-                self.signature(&format!("{}{kw} {}", vis(f.public), f.name), &f.params, &tail, f.line);
+                self.signature(&format!("{}{kw} {}{}", vis(f.public), f.name, tparams_text(&f.tparams)), &f.params, &tail, f.line);
             }
         }
         if !has_clauses {
@@ -683,11 +689,28 @@ impl Printer {
             ExprKind::Unit => "()".into(),
             ExprKind::Var(n) => n.clone(),
             ExprKind::Path(p) => p.join("."),
-            ExprKind::Call { path, args } => {
+            ExprKind::Call { path, targs, args } => {
                 if multiline_comment(self) {
                     return None;
                 }
-                format!("{}({})", path.join("."), list(args, head)?)
+                format!("{}{}({})", path.join("."), targs_str(targs), list(args, head)?)
+            }
+            ExprKind::Lambda { params, ret, body } => {
+                let b = match &body.kind {
+                    ExprKind::Block(b) => self.inline_block(b)?,
+                    _ => self.inl(body, false)?,
+                };
+                format!("{} {b}", lambda_head(params, ret))
+            }
+            ExprKind::Apply { callee, args } => {
+                if multiline_comment(self) {
+                    return None;
+                }
+                format!("{}({})", self.target(callee, head)?, list(args, head)?)
+            }
+            ExprKind::Budget { limits, body } => {
+                let ls: Vec<String> = limits.iter().map(|(k, v)| Some(format!("{k}: {}", self.inl(v, head)?))).collect::<Option<_>>()?;
+                format!("budget({}) {}", ls.join(", "), self.inline_block(body)?)
             }
             ExprKind::Field(x, f) => format!("{}.{f}", self.target(x, head)?),
             ExprKind::TupleIdx(x, i) => format!("{}.{i}", self.target(x, head)?),
@@ -773,6 +796,9 @@ impl Printer {
     }
 
     fn operand(&self, c: &Expr, p: u8, rhs: bool, head: bool) -> Option<String> {
+        if matches!(c.kind, ExprKind::Lambda { .. }) {
+            return Some(format!("({})", self.inl(c, false)?));
+        }
         if let ExprKind::Binary(op, ..) = &c.kind {
             let q = op_prec(*op);
             if q < p || (rhs && q == p) {
@@ -904,14 +930,38 @@ impl Printer {
                 self.expr(i, head);
                 self.w("]");
             }
-            ExprKind::Call { path, args } if args.len() == 1 && matches!(args[0].kind, ExprKind::Call { .. } | ExprKind::Record { .. } | ExprKind::List(_) | ExprKind::Tuple(_)) && wrappable(&args[0]) => {
-                self.w(&format!("{}(", path.join(".")));
+            ExprKind::Call { path, targs, args } if args.len() == 1 && matches!(args[0].kind, ExprKind::Call { .. } | ExprKind::Record { .. } | ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Lambda { .. }) && wrappable(&args[0]) => {
+                self.w(&format!("{}{}(", path.join("."), targs_str(targs)));
                 self.expr(&args[0], head);
                 self.w(")");
             }
-            ExprKind::Call { path, args } => {
+            ExprKind::Call { path, targs, args } => {
                 let a: Vec<&Expr> = args.iter().collect();
-                self.wrapped(&format!("{}(", path.join(".")), ")", &a, head, None);
+                self.wrapped(&format!("{}{}(", path.join("."), targs_str(targs)), ")", &a, head, None);
+            }
+            ExprKind::Lambda { params, ret, body } => {
+                self.w(&format!("{} ", lambda_head(params, ret)));
+                match &body.kind {
+                    ExprKind::Block(b) => self.block(b, true),
+                    _ => self.expr(body, false),
+                }
+            }
+            ExprKind::Apply { callee, args } => {
+                self.paren_multi(callee, postfix_parens(callee), head);
+                let a: Vec<&Expr> = args.iter().collect();
+                self.wrapped("(", ")", &a, head, None);
+            }
+            ExprKind::Budget { limits, body } => {
+                self.w("budget(");
+                for (i, (k, v)) in limits.iter().enumerate() {
+                    if i > 0 {
+                        self.w(", ");
+                    }
+                    self.w(&format!("{k}: "));
+                    self.expr(v, head);
+                }
+                self.w(") ");
+                self.block(body, false);
             }
             ExprKind::List(es) => {
                 let a: Vec<&Expr> = es.iter().collect();
@@ -1123,7 +1173,9 @@ fn leaf_stmt(s: &Stmt) -> bool {
 /// No nested control flow or blocks: safe to keep on one line inside `{ }`.
 fn leaf_expr(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Parallel(_) | ExprKind::Race(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } | ExprKind::Checkpoint { .. } => false,
+        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) | ExprKind::Parallel(_) | ExprKind::Race(_) | ExprKind::Timeout { .. } | ExprKind::Retry { .. } | ExprKind::Checkpoint { .. } | ExprKind::Budget { .. } => false,
+        ExprKind::Lambda { body, .. } => leaf_expr(body),
+        ExprKind::Apply { callee, args } => leaf_expr(callee) && args.iter().all(leaf_expr),
         ExprKind::Call { args: es, .. } | ExprKind::List(es) | ExprKind::Tuple(es) => es.iter().all(leaf_expr),
         ExprKind::Field(x, _) | ExprKind::TupleIdx(x, _) | ExprKind::Neg(x) | ExprKind::Not(x) | ExprKind::Try(x) | ExprKind::Spawn(x) | ExprKind::Await(x) => leaf_expr(x),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => leaf_expr(a) && leaf_expr(b),
@@ -1135,7 +1187,9 @@ fn leaf_expr(e: &Expr) -> bool {
 /// Can `expr_multi` produce a better layout than one long line?
 fn wrappable(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call { args, .. } => !args.is_empty(),
+        ExprKind::Call { args, .. } | ExprKind::Apply { args, .. } => !args.is_empty(),
+        ExprKind::Lambda { body, .. } => matches!(body.kind, ExprKind::Block(_)) || wrappable(body),
+        ExprKind::Budget { .. } => true,
         ExprKind::List(es) | ExprKind::Tuple(es) => !es.is_empty(),
         ExprKind::Binary(..) => true,
         ExprKind::Record { fields, .. } => !fields.is_empty(),
@@ -1146,7 +1200,7 @@ fn wrappable(e: &Expr) -> bool {
 }
 
 fn postfix_parens(c: &Expr) -> bool {
-    matches!(c.kind, ExprKind::Binary(..) | ExprKind::Neg(_) | ExprKind::Not(_) | ExprKind::Await(_) | ExprKind::Spawn(_) | ExprKind::Int(_) | ExprKind::Dur(_))
+    matches!(c.kind, ExprKind::Binary(..) | ExprKind::Neg(_) | ExprKind::Not(_) | ExprKind::Await(_) | ExprKind::Spawn(_) | ExprKind::Int(_) | ExprKind::Dur(_) | ExprKind::Lambda { .. })
 }
 
 fn op_prec(op: BinOp) -> u8 {
@@ -1193,11 +1247,25 @@ fn pat_str(p: &Pattern) -> String {
 }
 
 fn ty_str(t: &TypeExpr) -> String {
-    match t {
-        TypeExpr::Name(n, args, _) if args.is_empty() => n.clone(),
-        TypeExpr::Name(n, args, _) => format!("{n}<{}>", args.iter().map(ty_str).collect::<Vec<_>>().join(", ")),
-        TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(ty_str).collect::<Vec<_>>().join(", ")),
+    t.to_string()
+}
+
+fn targs_str(ts: &[TypeExpr]) -> String {
+    if ts.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", ts.iter().map(ty_str).collect::<Vec<_>>().join(", "))
     }
+}
+
+/// `|a, b: Int| -> T` head of a closure.
+fn lambda_head(params: &[(String, Option<TypeExpr>)], ret: &Option<TypeExpr>) -> String {
+    let ps: Vec<String> = params.iter().map(|(n, t)| t.as_ref().map_or(n.clone(), |t| format!("{n}: {}", ty_str(t)))).collect();
+    let mut h = if ps.is_empty() { "||".to_string() } else { format!("|{}|", ps.join(", ")) };
+    if let Some(r) = ret {
+        h.push_str(&format!(" -> {}", ty_str(r)));
+    }
+    h
 }
 
 fn dur_str(ms: i64) -> String {

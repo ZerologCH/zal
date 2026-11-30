@@ -137,10 +137,16 @@ task f() -> Int requires tool.slow {
 }"#;
     let mut h = MockHost::default();
     h.tools.insert("slow".into(), MockTool { echo: true, ..tool(50) });
-    let t0 = Instant::now();
-    assert_eq!(int(&run(src, "f", vec![], h, &["tool.slow"]).unwrap()), 6);
-    let el = t0.elapsed();
-    assert!(el < Duration::from_millis(120), "branches ran sequentially: {el:?}");
+    // Overlap is proven by the scheduler's own count of host calls in flight
+    // at the same time, not by wall-clock time: a fixed millisecond bound
+    // broke under load (130-134 ms on a busy machine) although the calls
+    // overlapped. Sequential branches would never have more than one call
+    // in flight.
+    let p = compile(src);
+    let mut vm = Vm::new(&p, h, PolicyBroker::new(vec!["tool.slow".into()]));
+    assert_eq!(int(&vm.run("f", vec![]).unwrap()), 6);
+    assert_eq!(vm.stats.max_inflight, 3, "the three branches did not overlap");
+    assert_eq!(vm.stats.host_calls, 3);
 }
 
 #[test]
@@ -514,44 +520,49 @@ fn ro_host(latency: u64, fail_first: u32) -> MockHost {
     h
 }
 
-fn timed(entry: &str, args: Vec<Value>, host: MockHost) -> (Result<Value, String>, Duration) {
+/// Result, wall time and the most host calls in flight at once. Concurrency
+/// is asserted on the in-flight count (deterministic); wall time is only used
+/// as a lower bound, which load cannot break.
+fn timed(entry: &str, args: Vec<Value>, host: MockHost) -> (Result<Value, String>, Duration, u32) {
     let p = compile(AUTOPAR);
     let mut vm = Vm::new(&p, host, PolicyBroker::new(vec!["tool.read".into(), "tool.write".into()]));
     let t = Instant::now();
     let r = vm.run(entry, args).map_err(|e| e.msg);
-    (r, t.elapsed())
+    (r, t.elapsed(), vm.stats.max_inflight)
 }
 
 #[test]
 fn autopar_runs_independent_readonly_calls_concurrently() {
-    let (r, el) = timed("independent", vec![], ro_host(40, 0));
+    let (r, _, inflight) = timed("independent", vec![], ro_host(40, 0));
     assert_eq!(r.unwrap(), Value::Variant(0, Some(zal_vm::value::str_val("abcd").into())));
-    assert!(el < Duration::from_millis(120), "4 × 40 ms ran sequentially: {el:?}");
+    assert_eq!(inflight, 4, "the 4 read-only calls did not run concurrently");
 }
 
 #[test]
 fn autopar_keeps_dependent_and_effectful_calls_sequential() {
-    let (_, el) = timed("dependent", vec![], ro_host(40, 0));
+    let (_, el, inflight) = timed("dependent", vec![], ro_host(40, 0));
     assert!(el >= Duration::from_millis(78), "dependent call must wait: {el:?}");
-    let (_, el) = timed("writes", vec![], ro_host(40, 0));
+    assert_eq!(inflight, 1, "dependent calls overlapped");
+    let (_, el, inflight) = timed("writes", vec![], ro_host(40, 0));
     assert!(el >= Duration::from_millis(78), "non-readonly calls must stay ordered: {el:?}");
+    assert_eq!(inflight, 1, "non-readonly calls overlapped");
 }
 
 #[test]
 fn autopar_loop_collects_in_list_order_concurrently() {
     let files: Vec<Value> = (0..8).map(|i| zal_vm::value::str_val(&format!("f{i}"))).collect();
     let list = || Value::List(std::rc::Rc::new(files.clone()));
-    let (r, el) = timed("looped", vec![list()], ro_host(40, 0));
+    let (r, _, inflight) = timed("looped", vec![list()], ro_host(40, 0));
     assert_eq!(r.unwrap(), Value::Variant(0, Some(Value::Int(16 * 100 + 8).into())));
-    assert!(el < Duration::from_millis(160), "8 × 40 ms ran sequentially: {el:?}");
-    let (r, _) = timed("order", vec![list()], ro_host(0, 0));
+    assert_eq!(inflight, 8, "the 8 loop calls did not run concurrently");
+    let (r, _, _) = timed("order", vec![list()], ro_host(0, 0));
     assert_eq!(r.unwrap(), Value::Variant(0, Some(zal_vm::value::str_val("f0f1f2f3f4f5f6f7").into())));
 }
 
 #[test]
 fn autopar_preserves_early_failure() {
     // The first read fails: the function returns that error, like sequential code.
-    let (r, _) = timed("independent", vec![], ro_host(10, 1));
+    let (r, _, _) = timed("independent", vec![], ro_host(10, 1));
     assert!(matches!(r.unwrap(), Value::Variant(1, _)));
 }
 

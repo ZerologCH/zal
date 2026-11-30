@@ -9,6 +9,9 @@
 //!
 //! Link: `cc out.o libzal_aot.a -lpthread -ldl -lm -o out`.
 
+// Unsafe code only in the items marked `#[allow(unsafe_code)]` (SECURITY.md, "Unsafe code").
+#![deny(unsafe_code)]
+
 use std::ffi::{c_char, c_int, CStr};
 
 use zal_ir::Program;
@@ -86,6 +89,7 @@ pub fn run(prog: &Program, table: Vec<Option<NativeFn>>, o: &RunArgs) -> Result<
     Ok(())
 }
 
+#[allow(unsafe_code)]
 fn real_main(argv: Vec<String>) -> c_int {
     // SAFETY: the linked backend object defines these symbols (RFC 0002 §5).
     let (ir, table) = unsafe {
@@ -118,6 +122,7 @@ fn real_main(argv: Vec<String>) -> c_int {
 ///
 /// # Safety
 /// Called by the C runtime with valid `argc`/`argv`.
+#[allow(unsafe_code)]
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     let args: Vec<String> = (1..argc.max(0) as usize).map(|i| CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned()).collect();

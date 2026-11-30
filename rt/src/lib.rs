@@ -4,8 +4,12 @@
 //! cancellation, tasks that can be awaited many times, per-call capability
 //! checks and budgets. Generated code is plain Rust using these primitives.
 
+// Unsafe code only in the items marked `#[allow(unsafe_code)]` (SECURITY.md, "Unsafe code").
+#![deny(unsafe_code)]
+
 use std::cell::RefCell;
 
+#[allow(unsafe_code)] // size-class allocator; inventory in SECURITY.md
 mod alloc;
 pub use alloc::ZalAlloc;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -191,6 +195,7 @@ pub fn check_deadline() -> Result<(), Trap> {
 }
 
 /// `a + b + ...` over strings in one allocation (directly into the Rc).
+#[allow(unsafe_code)]
 pub fn concat(parts: &[&str]) -> Str {
     let total: usize = parts.iter().map(|p| p.len()).sum();
     let mut buf: Rc<[std::mem::MaybeUninit<u8>]> = Rc::new_uninit_slice(total);
@@ -704,6 +709,7 @@ thread_local! {
     static PREFLIGHT_OK: std::cell::Cell<(usize, usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
 
+#[allow(unsafe_code)]
 fn waker_for(id: usize) -> Waker {
     fn clone(p: *const ()) -> RawWaker {
         RawWaker::new(p, &VTABLE)

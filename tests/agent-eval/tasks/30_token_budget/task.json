@@ -1,0 +1,71 @@
+{
+  "id": "30_token_budget",
+  "title": "Token budget around an LLM step",
+  "category": "budgets",
+  "difficulty": "hard",
+  "prompt": "Write `summarise(docs)`: call `llm(doc)` for each document inside a nested budget of at most 1000 tokens (the host reports tokens per call). Return `Ok(n)` with the number of summaries when the budget held, `Err(\"budget\")` when the token budget was exceeded.",
+  "interface": "extern tool llm(doc: Str) -> Str\nworkflow summarise(docs: List<Str>) -> Result<Int, Str>",
+  "cases": [
+    {
+      "name": "within budget",
+      "entry": "summarise",
+      "args": [
+        [
+          "a",
+          "b"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "llm": {
+            "result": "s",
+            "usage": {
+              "tokens": 400
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.llm"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 2
+        }
+      }
+    },
+    {
+      "name": "over budget",
+      "entry": "summarise",
+      "args": [
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "llm": {
+            "result": "s",
+            "usage": {
+              "tokens": 400
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.llm"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "budget"
+        }
+      }
+    }
+  ]
+}

@@ -50,10 +50,11 @@ pub const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("await", "`await t` — wait for a `Task<T>` and yield T."),
     ("ensure", "`ensure cond, err` — return `Err(err)` from the enclosing function unless cond holds."),
     ("requires", "`requires kind.name, ...` — effects a task or workflow may use (capabilities, SPEC §5)."),
-    ("budget", "`budget { timeout: 30s, max_parallel: 4, max_tool_calls: 20 }` — limits of a workflow run (SPEC §8)."),
+    ("budget", "`budget { timeout: 30s, max_parallel: 4, max_tool_calls: 20, max_tokens: 50_000 }` — limits of a workflow run; `budget(max_steps: 10_000, max_cost_micros: 2_000_000) { body }` — a nested scope that can only narrow the enclosing budgets and yields `Result<T, BudgetError>` (SPEC §8). Keys: timeout, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros (1 USD = 1_000_000)."),
+    ("BudgetError", "`enum BudgetError { Timeout, Steps, ToolCalls, Retries, Tokens, Cost }` — the limit a `budget(..) { }` scope exceeded (SPEC §8.1)."),
     ("workflow", "`workflow` — an entry point with effects and an optional budget; may contain checkpoints."),
     ("task", "`task` — a function that may use effects declared with `requires`."),
-    ("fn", "`fn` — a pure function: no effects, no checkpoints."),
+    ("fn", "`fn` — a pure function: no effects, no checkpoints. `fn(A) -> B` is the type of a pure function value; `task(A) -> B requires(tool.x)` one that may use the listed effects. Closures: `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }` (SPEC §13)."),
     ("extern", "`extern KIND name(params) -> T` — a host function; calling it needs the effect `KIND.name`."),
     ("import", "`import \"path.zal\" as m { a, B }` — load a module with its own namespace; reach its `pub` members as `m.x` (ZAL 0.3). `import a.b.c` is the legacy form with one shared namespace."),
     ("pub", "`pub` — make a declaration visible to modules that import this one (ZAL 0.3)."),
@@ -85,11 +86,7 @@ pub struct Ctx<'a> {
 }
 
 pub fn ty_str(t: &TypeExpr) -> String {
-    match t {
-        TypeExpr::Name(n, a, _) if a.is_empty() => n.clone(),
-        TypeExpr::Name(n, a, _) => format!("{n}<{}>", a.iter().map(ty_str).collect::<Vec<_>>().join(", ")),
-        TypeExpr::Tuple(ts, _) => format!("({})", ts.iter().map(ty_str).collect::<Vec<_>>().join(", ")),
-    }
+    t.to_string()
 }
 
 fn params_str(ps: &[(String, TypeExpr)]) -> String {
@@ -114,7 +111,7 @@ pub fn signature(item: &Item) -> String {
                 FuncKind::Workflow => "workflow",
                 FuncKind::Test => return format!("test {:?}", f.name),
             };
-            let mut s = format!("{}{kw} {}({})", vis(f.public), f.name, params_str(&f.params));
+            let mut s = format!("{}{kw} {}{}({})", vis(f.public), f.name, tparams_text(&f.tparams), params_str(&f.params));
             if let Some(r) = &f.ret {
                 s.push_str(&format!(" -> {}", ty_str(r)));
             }
@@ -129,10 +126,10 @@ pub fn signature(item: &Item) -> String {
         Item::Extern { kind, name, params, ret, readonly, public, .. } => {
             format!("{}extern {kind} {name}({}) -> {}{}", vis(*public), params_str(params), ty_str(ret), if *readonly { " readonly" } else { "" })
         }
-        Item::Record { name, fields, public, .. } => format!("{}type {name} = {{ {} }}", vis(*public), params_str(fields)),
-        Item::Enum { name, variants, public, .. } => {
+        Item::Record { name, tparams, fields, public, .. } => format!("{}type {name}{} = {{ {} }}", vis(*public), tparams_text(tparams), params_str(fields)),
+        Item::Enum { name, tparams, variants, public, .. } => {
             let vs: Vec<String> = variants.iter().map(|(v, t)| t.as_ref().map_or(v.clone(), |t| format!("{v}({})", ty_str(t)))).collect();
-            format!("{}enum {name} {{ {} }}", vis(*public), vs.join(", "))
+            format!("{}enum {name}{} {{ {} }}", vis(*public), tparams_text(tparams), vs.join(", "))
         }
     }
 }
@@ -159,6 +156,15 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             arms.iter().for_each(|(_, a)| walk_expr(a, f));
         }
         ExprKind::Block(bl) | ExprKind::Checkpoint { body: bl, .. } => b(bl, f),
+        ExprKind::Lambda { body, .. } => walk_expr(body, f),
+        ExprKind::Apply { callee, args } => {
+            walk_expr(callee, f);
+            args.iter().for_each(|a| walk_expr(a, f));
+        }
+        ExprKind::Budget { limits, body } => {
+            limits.iter().for_each(|(_, a)| walk_expr(a, f));
+            b(body, f);
+        }
         ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::Parallel(es) | ExprKind::Race(es) => es.iter().for_each(|a| walk_expr(a, f)),
         ExprKind::Record { fields, .. } => fields.iter().for_each(|(_, a)| walk_expr(a, f)),
         ExprKind::Timeout { dur, body } => {
@@ -215,6 +221,7 @@ fn mentions_secret(t: &TypeExpr) -> bool {
     match t {
         TypeExpr::Name(n, a, _) => n == "Secret" || a.iter().any(mentions_secret),
         TypeExpr::Tuple(ts, _) => ts.iter().any(mentions_secret),
+        TypeExpr::Fn { params, ret, .. } => params.iter().any(mentions_secret) || ret.as_deref().is_some_and(mentions_secret),
     }
 }
 
@@ -435,6 +442,9 @@ impl<'a> Ctx<'a> {
             let cs: Vec<char> = head.chars().collect();
             let chain = crate::text::chain_at(head, cs.len()).map(|c| c.0).unwrap_or_default();
             if let [k] = chain.as_slice() {
+                if k == "BudgetError" {
+                    return zal_ir::BUDGET_ERRORS.iter().map(|v| item(v, 20, &format!("BudgetError.{v}"))).collect();
+                }
                 if EFFECT_KINDS.contains(&k.as_str()) && before.contains("requires") {
                     let mut v: Vec<Value> = self.loaded.units.iter().flat_map(|u| u.ast.items.iter()).filter_map(|i| match i {
                         Item::Extern { kind, name, .. } if kind == k => Some(item(name, 20, &signature(i))),
@@ -449,7 +459,8 @@ impl<'a> Ctx<'a> {
                 Some(Sym::Item { item: Item::Enum { name, variants, .. }, .. }) => {
                     variants.iter().map(|(v, t)| item(v, 20, &format!("{name}.{v}{}", t.as_ref().map(|t| format!("({})", ty_str(t))).unwrap_or_default()))).collect()
                 }
-                Some(Sym::Local(l)) => match self.type_item(0, &l.ty) {
+                // `Box<Int>` -> the generic record `Box`.
+                Some(Sym::Local(l)) => match self.type_item(0, l.ty.split('<').next().unwrap_or(&l.ty)) {
                     Some((_, Item::Record { fields, .. })) => fields.iter().map(|(f, t)| item(f, 5, &ty_str(t))).collect(),
                     _ => vec![],
                 },
@@ -495,6 +506,7 @@ impl<'a> Ctx<'a> {
         for t in BUILTIN_TYPES {
             add(item(t, 7, "builtin type"), &mut seen);
         }
+        add(item("BudgetError", 13, "enum BudgetError { Timeout, Steps, ToolCalls, Retries, Tokens, Cost }"), &mut seen);
         for k in KEYWORDS.iter().chain(["checkpoint", "pub", "struct", "test", "as"].iter()) {
             add(item(k, 14, "keyword"), &mut seen);
         }

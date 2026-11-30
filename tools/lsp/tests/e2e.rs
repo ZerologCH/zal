@@ -312,3 +312,43 @@ fn protocol_errors() {
     c.notify("exit", Value::Null);
     assert_eq!(c.child.wait().unwrap().code(), Some(1));
 }
+
+/// ZAL 0.4 in the editor: diagnostics with the `generic` code and fix,
+/// hover on generic signatures and inferred closure types, completion of
+/// `BudgetError` variants, formatting of closures and budget scopes.
+#[test]
+fn generics_closures_and_budgets_in_the_editor() {
+    let dir = workspace("w04");
+    let main = dir.join("main.zal");
+    let main_uri = uri(&main);
+    let mut c = Client::start();
+    c.request("initialize", json!({"processId": null, "rootUri": uri(&dir), "capabilities": {}}));
+    c.notify("initialized", json!({}));
+
+    let bad = "module app\nfn add<T>(a: T, b: T) -> T { a + b }\n";
+    c.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "zal", "version": 1, "text": bad}}));
+    let ds = c.diagnostics(&main_uri);
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0]["code"], "generic");
+    assert!(ds[0]["data"]["hint"].as_str().unwrap().contains("fn(T, T) -> T"), "{}", ds[0]);
+
+    let good = "module app\nfn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {\n    let mut out: List<U> = []\n    for x in xs {\n        out = push(out, f(x))\n    }\n    out\n}\nfn main() -> Int {\n    let double = |x: Int| x * 2\n    let ys = map(range(3), double)\n    let r = budget(max_steps: 1000) { len(ys) }\n    match r {\n        Ok(n) => n,\n        Err(e) => match e {\n            BudgetError.Steps => -1,\n            _ => -2,\n        },\n    }\n}\n";
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": good}]}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+    let h = hover_text(&mut c, &main_uri, good, "map(range", 1);
+    assert!(h.contains("fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U>"), "{h}");
+    let h = hover_text(&mut c, &main_uri, good, "let double", 5);
+    assert!(h.contains("fn(Int) -> Int"), "{h}");
+
+    let (l, ch) = at(good, "BudgetError.Steps", "BudgetError.".len());
+    let items = c.request("textDocument/completion", pos(&main_uri, l, ch));
+    let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+    assert!(labels.contains(&"Tokens") && labels.contains(&"Cost"), "{labels:?}");
+
+    let messy = "module app\nfn f() -> Int {\n    let g = |x:Int|->Int{x+1}\n    match budget(max_tokens:5){g(1)} { Ok(v) => v, Err(_) => 0 }\n}\n";
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": messy}]}));
+    let edits = c.request("textDocument/formatting", json!({"textDocument": {"uri": main_uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
+    let out = edits[0]["newText"].as_str().unwrap();
+    assert!(out.contains("let g = |x: Int| -> Int { x + 1 }") && out.contains("budget(max_tokens: 5) { g(1) }"), "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}

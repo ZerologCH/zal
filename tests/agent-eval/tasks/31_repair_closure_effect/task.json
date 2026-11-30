@@ -1,0 +1,40 @@
+{
+  "id": "31_repair_closure_effect",
+  "title": "Repair: effect hidden in a pure closure",
+  "category": "diagnostics",
+  "difficulty": "medium",
+  "prompt": "The ZAL program below does not compile; `zal check --json` output follows. Fix it with the smallest change that keeps the intended behaviour, and return every file.",
+  "interface": "keep the interface of broken/main.zal",
+  "cases": [
+    {
+      "name": "fetch both",
+      "entry": "total",
+      "args": [
+        [
+          "a",
+          "bb"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "fetch": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch"
+        ]
+      },
+      "expect": {
+        "result": 3
+      }
+    }
+  ],
+  "broken": {
+    "code": "effect",
+    "message": "the closure's function type does not allow it",
+    "hint": "requires(tool.fetch)"
+  }
+}

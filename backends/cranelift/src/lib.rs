@@ -6,6 +6,9 @@
 //!   `zal_fn_table`, `zal_fn_count`, `zal_ir`, `zal_ir_len` (RFC 0002 §5);
 //!   the `zal_rt_*` entry points stay undefined imports.
 
+// Unsafe code only in the items marked `#[allow(unsafe_code)]` (SECURITY.md, "Unsafe code").
+#![deny(unsafe_code)]
+
 pub mod abi;
 mod codegen;
 
@@ -139,6 +142,7 @@ impl JitCode {
 }
 
 impl Drop for JitCode {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         if let Some(m) = self.module.take() {
             // SAFETY: the table dies with us; callers must not keep copies of
@@ -149,6 +153,7 @@ impl Drop for JitCode {
 }
 
 // SAFETY: the module is only touched in `drop`; the code itself is immutable.
+#[allow(unsafe_code)]
 unsafe impl Send for JitCode {}
 
 /// Compile `prog` into executable memory, linked against the `zal-vm` runtime.
@@ -163,6 +168,7 @@ pub fn jit_with(prog: &Program, rt: &[(&'static str, *const u8)]) -> Result<JitC
     jit_inner(prog, rt, false)
 }
 
+#[allow(unsafe_code)]
 fn jit_inner(prog: &Program, rt: &[(&'static str, *const u8)], v4: bool) -> Result<JitCode, String> {
     let isa = host_isa(false)?;
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
