@@ -1,5 +1,7 @@
 //! ZAL stage-0 compiler: source → AST → typed/effect-checked → ZAL IR v1.
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 pub mod check;
 pub mod fmt;

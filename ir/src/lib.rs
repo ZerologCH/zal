@@ -4,6 +4,8 @@
 //! bytecode per function plus the static facts (effects, extern signatures,
 //! budgets) the host needs to authorize a run *before* executing anything.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 pub const IR_VERSION: u32 = 1;

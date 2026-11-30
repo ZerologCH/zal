@@ -1,5 +1,7 @@
 //! `zal` command line: check, build, ir, run, test.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;

@@ -1,5 +1,7 @@
 //! Sampling profile of a ZAL run (SIGPROF, no root needed).
 //! Usage: zal-prof <file.zal> <entry> <args.json> <mock.json> <policy.json> [iters]
+
+#![forbid(unsafe_code)]
 use zal_vm::host::{MockHost, PolicyBroker};
 use zal_vm::Vm;
 

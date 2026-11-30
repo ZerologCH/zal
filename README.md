@@ -36,18 +36,25 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 Version 0.1, stage 0, working and tested:
 
 - compiler (types, effects, capabilities), IR v1 with verifier, VM;
-- two direct machine-code backends (RFC 0002), no Rust source in between:
-  **Cranelift** (`--backend cranelift`) and ZAL's **own x86-64 code generator**
-  (`--backend x64`: own encoder, W^X JIT memory, own ELF object writer).
-  `zal run … --backend <name>` runs JIT-compiled code, `zal build … --backend
-  <name> -o app` links a standalone executable against `libzal_aot.a`
-  (`cargo build --release -p zal-aot`). The older `zal native` (Rust source
-  on `zal-rt`) remains only as a reference backend;
+- primary backends: the **VM** and **Cranelift** machine code (`--backend
+  cranelift`, JIT or AOT via `zal build … --backend cranelift -o app` against
+  `libzal_aot.a`, `cargo build --release -p zal-aot`);
+- ZAL's **own x86-64 code generator** (`--backend x64`: own encoder, W^X JIT
+  memory, own ELF object writer) is **optional and frozen at 0.1**: it keeps
+  running 0.1 programs and gets no new language features. The older `zal
+  native` (Rust source on `zal-rt`) remains only as a frozen reference
+  backend;
 - automatic parallelization of independent `readonly` tool calls;
 - `zal fmt`, `zal check --json` with fix hints, agent cheat sheet
   (docs/AGENTS.md) — 7 of 8 agent tasks written correctly on the first try by
   a small model (tests/agent-eval/REPORT.md);
 - VM vs native differential suite (tests/differential) and IR fuzzing.
+
+Memory safety, honestly: `zal-ir`, `zal-compiler` and `zal-cli` contain no
+`unsafe` (`#![forbid(unsafe_code)]`). Production `unsafe` lives in the VM
+(unchecked operand stack after IR verification, the native-code ABI, the
+allocator), the Cranelift JIT glue and the frozen x64 JIT; the breakdown per
+crate is in [ARCHITECTURE.md](ARCHITECTURE.md#unsafe-code).
 
 Performance, honestly: ZAL native is
 about 2.3× faster than a lean generic Rust engine on fixed workflows and
@@ -94,4 +101,5 @@ ZAL is source-available under the [Business Source License 1.1](LICENSE).
   infrastructure, or offering it as a hosted service. Contact us at
   info@zerolog.ch.
 - **Becomes open source:** each version converts to the Apache License 2.0 four
-  years after its release (0.1.0 on 2026-11-16).
+  years after its release: 0.1.0 was released on 2026-11-07 and converts on
+  2030-11-07.

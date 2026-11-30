@@ -58,8 +58,9 @@ that already finished.
 
 ## Later and optional
 
-- More native targets beyond x86-64 (for example aarch64), after the backend
-  interface is stable.
+- More native targets beyond x86-64 (for example aarch64) through Cranelift,
+  after the backend interface is stable. The VM and Cranelift are the primary
+  backends; ZAL's own x86-64 code generator is optional and frozen at 0.1.
 - Self-hosting: the compiler front end rewritten in ZAL. This is optional and
   not a precondition for anything above (see [BOOTSTRAP.md](BOOTSTRAP.md)).
 
@@ -67,10 +68,11 @@ that already finished.
 
 ZAL is published under the Business Source License 1.1 (see
 [LICENSE](LICENSE)). Each version becomes Apache License 2.0 four years after
-its release. Personal and home-lab use, learning and research, and open source
-projects are free. Organizations that want to use ZAL in production or
-integrate it into their products or infrastructure need a commercial license;
-contact us at info@zerolog.ch.
+its release: 0.1.0 was released on 2026-11-07 and converts on 2030-11-07.
+Personal and home-lab use, learning and research, and open source projects are
+free. Organizations that want to use ZAL in production or integrate it into
+their products or infrastructure need a commercial license; contact us at
+info@zerolog.ch.
 
 ## Feedback
 

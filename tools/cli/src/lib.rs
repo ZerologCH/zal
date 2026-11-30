@@ -1,6 +1,8 @@
 //! Library side of the `zal` CLI: machine-code backend registry and the AOT
 //! link step (RFC 0002 §5-§6).
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 use zal_ir::Program;
