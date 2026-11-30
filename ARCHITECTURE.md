@@ -21,9 +21,9 @@
 |---|---|---|
 | `ir/` | `zal-ir` | IR v1 data model, JSON (de)serialization, version check, disassembler |
 | `compiler/` | `zal-compiler` | lexer, parser, AST, type/effect checker fused with bytecode emission, module loader |
-| `vm/` | `zal-vm` | stack VM with cooperative fibers, host ABI (`Host`, `Broker`), JSON marshalling |
+| `vm/` | `zal-vm` | stack VM with cooperative fibers, host ABI (`Host`, `Broker`, protocol v2), JSON marshalling, journal stores (`JournalStore`, in-memory, file) |
 | `backends/cranelift/` | `zal-backend-cranelift` | primary machine-code backend: verified IR → Cranelift → JIT or AOT object |
-| `backends/x64/` | `zal-backend-x64` | own x86-64 encoder/JIT/ELF writer; **optional, frozen at 0.1 (IR v1)** |
+| `backends/x64/` | `zal-backend-x64` | own x86-64 encoder/JIT/ELF writer; **optional, frozen at 0.1 (IR v1)**, refuses IR v2 |
 | `runtime/aot/` | `zal-aot` | `libzal_aot.a`: runtime for AOT executables (VM dispatcher + host) |
 | `rt/` | `zal-rt` | runtime of the frozen reference backend `zal native` (generated Rust) |
 | `tools/cli/` | `zal-cli` | `zal check / build / ir / run / test / bench` |
@@ -43,6 +43,9 @@ VM only provides mechanisms.
 | Budget enforcement (deadline, in-flight limit, call count) | VM (declared in ZAL) |
 | Capability decision | external broker (`Broker` trait) |
 | Side effects (tools, network, files, secrets) | host adapters behind `Host` |
+| Which steps are durable, their names | ZAL code (`checkpoint`) |
+| Step keys, journal replay and writes | VM (`CkptEnter`/`CkptLeave`), storage behind `JournalStore` |
+| Secret plaintext | only in `Value::Secret` and the host argument path |
 
 ## Compiler
 
@@ -64,21 +67,32 @@ separate functions whose parameters are the captured variables, which is how the
   and their in-flight host calls.
 - Traps carry a ZAL stack trace (function, line).
 
+- Durable runs (`Vm::set_journal`): `CkptEnter` pops the step name, computes
+  the key from the fiber's scope stack and either pushes the replayed value and
+  `true` or the key and `false`; `JumpIfTrue` skips the body call on a hit;
+  `CkptLeave` journals the body's result under the key. Each fiber keeps its
+  own scope stack (checkpoint bodies, spawn index), so keys never depend on
+  scheduling. Cranelift code reaches both ops through the generic `zal_rt_op`
+  path, i.e. the same interpreter code.
+
 ## IR
 
-`ir/src/lib.rs` defines the IR. It is versioned (`ir_version`, currently 1);
-the VM refuses other versions. IR v1 is stack bytecode plus static facts per
-function (effects, budget, param/return types) and extern signatures. A
+`ir/src/lib.rs` defines the IR. It is versioned (`ir_version` 1 or 2); the VM
+reads both and refuses others. IR v1 is stack bytecode plus static facts per
+function (effects, budget, param/return types) and extern signatures. IR v2
+adds `CkptEnter`/`CkptLeave` and `Ty::Secret`; the compiler writes v1 for every
+program without them, and the verifier refuses v2 features in a v1 file. A
 graph-shaped IR for whole-workflow optimization is a Phase 3 research item, not
-part of v1.
+part of v1/v2.
 
 ## Backends
 
 The VM and Cranelift are the primary backends: both run every language
-feature, and the language suite runs on both (`backends/cranelift/tests/
-language_cranelift.rs`). The own x86-64 backend (RFC 0002 backend B) is
-optional and frozen at ZAL 0.1: it keeps compiling IR v1 programs and receives
-no new language features. New targets (e.g. aarch64) would come through
+feature, and the test suites run on both (`backends/cranelift/tests/
+language_cranelift.rs`, `durable_cranelift.rs`). The own x86-64 backend
+(RFC 0002 backend B) is optional and frozen at ZAL 0.1: it keeps compiling IR
+v1 programs and returns `unsupported by backend x64: …` for IR v2 programs
+instead of generating code. New targets (e.g. aarch64) would come through
 Cranelift.
 
 ## Unsafe code
@@ -92,4 +106,5 @@ Cranelift.
 | `zal-rt`, `zal-aot` | 8, 2 | allocator and C entry point of the frozen reference backend and AOT executables |
 
 Counted as `unsafe { }` blocks, `unsafe fn` and `unsafe impl` in `src/`
-(tests excluded).
+(tests excluded). The 0.2 features (checkpoint, journal stores, secrets) added
+none.

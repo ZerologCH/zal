@@ -1,0 +1,24 @@
+module agents.durable_publish
+
+// Durable workflow: each side effect sits in a checkpoint, so a resumed run
+// (same --run-id) replays finished steps instead of repeating them.
+type Draft = { id: Str, words: Int }
+
+extern tool write_draft(topic: Str) -> Result<Draft, Str>
+extern tool review(d: Draft) -> Result<Bool, Str>
+extern tool publish(d: Draft, channel: Str) -> Result<Str, Str>
+
+workflow publish_post(topic: Str, channels: List<Str>) -> Result<List<Str>, Str>
+    requires tool.write_draft, tool.review, tool.publish
+    budget { timeout: 10min, max_parallel: 2, max_tool_calls: 20 }
+{
+    let draft = checkpoint "draft" { write_draft(topic) }?
+    let approved = checkpoint "review" { review(draft) }?
+    ensure approved, "review rejected draft " + draft.id
+    let mut links: List<Str> = []
+    for c in channels {
+        let link = checkpoint "publish" { publish(draft, c) }?
+        links = push(links, link)
+    }
+    Ok(links)
+}

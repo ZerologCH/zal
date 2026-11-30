@@ -1,4 +1,4 @@
-# ZAL Language Specification — v0.1 (stage-0)
+# ZAL Language Specification — v0.2 (stage-0)
 
 Status: implemented by the stage-0 compiler in `compiler/` and the VM in `vm/`.
 Everything in this document is covered by the test suite (`cargo test`) unless
@@ -30,7 +30,8 @@ Comments start with `//` and run to the end of the line.
 - Keywords: `module import type enum fn task workflow extern requires budget let mut
   if else while for in return match parallel race timeout retry spawn await ensure
   true false assert break continue`. `test` is contextual (only before a string at
-  the top level), so a tool may be called `test`.
+  the top level), so a tool may be called `test`. `checkpoint` is contextual too
+  (only directly before a string, §11); `checkpoint(...)` stays an ordinary call.
 
 Newlines are not tokens, but a call `f(...)`, an index `x[...]` and a binary `-`
 do not continue across a line break. `a\n(b)` is two statements.
@@ -73,6 +74,7 @@ primary   = INT | DUR | STRING | "true" | "false" | "(" ")" | "(" expr ")"
           | "race" "{" expr { [","] expr } "}"
           | "timeout" "(" expr ")" block
           | "retry" "(" expr [ "," "backoff" ":" expr ] ")" block
+          | "checkpoint" STRING block                       (* §11 *)
           | path [ "(" args ")" ] | UPPER_IDENT "{" fieldinit { "," fieldinit } "}" ;
 if        = "if" expr block [ "else" ( if | block ) ] ;
 match     = "match" expr "{" { pattern "=>" expr [","] } "}" ;
@@ -98,6 +100,7 @@ nesting is a compile error.
 | `Result<T, E>` | `Ok(x)`, `Err(e)` |
 | `(A, B, ...)` | tuples, `.0`, `.1`, destructured by `let (a, b) = ...` |
 | `Task<T>` | handle of a concurrently running computation |
+| `Secret<T>` | opaque secret value (§12); `T` may not contain `Secret` or `Task` |
 | records, enums | nominal; declared with `type` and `enum` |
 
 Type inference is local (unification). Function signatures are explicit; a
@@ -127,6 +130,9 @@ The checker enforces, statically and transitively:
 3. `KIND.*` covers every effect of that kind.
 
 Static effects are a *request*, never a grant. See §9.
+
+An `extern secret` must return `Secret<T>` (or an `Option`/`Result` of it), so
+a secret is opaque from the moment it enters the run (§12).
 
 ## 6. Statements and expressions
 
@@ -238,6 +244,27 @@ The JSONL host protocol (`zal run --host '<cmd>'`):
 → {"id":3,"cancel":true}
 ```
 
+**Host protocol v2** is used for durable runs only (a run with a run id and
+a journal, §11); every other run speaks v1 unchanged. A v2 run starts with a
+handshake, and every request names the run and the enclosing checkpoint:
+
+```text
+→ {"hello":{"protocol":2,"run_id":"rel-42","resume":true,"completed":["build#0","test#0"]}}
+← {"hello":{"protocol":2}}
+→ {"id":1,"tool":"deploy","effect":"tool.deploy","args":{...},"run_id":"rel-42","checkpoint":"deploy#1"}
+```
+
+`completed` lists the step keys that will be replayed. `checkpoint` is the key
+of the innermost checkpoint (or spawned branch) the call runs in, `null` at the
+top level; together with `run_id` it is an idempotency key for the tool. A host
+that does not answer the hello with protocol 2 within 10 s is refused (fail
+closed). Parameters declared `Secret<T>` are sent in clear: the tool needs the
+value, and the broker allowed the program to hand it over.
+
+IR versions: the VM reads IR v1 and v2. IR v2 adds `CkptEnter`/`CkptLeave`
+and the `Secret` type; the compiler writes `ir_version: 1` for every program
+that uses neither, so 0.1 programs keep producing identical IR v1.
+
 ## 10. Built-in functions
 
 `len push get set remove range map_new map_with_capacity map_get map_set map_has map_keys str print
@@ -245,8 +272,114 @@ join await_any cancel sleep json_str`. `json_str(s)` returns `s` as a quoted, es
 returns `Option`. `str` of an enum/Option/Result value prints `#tag(payload)` in
 v0.1 because runtime values carry no type names.
 
-## 11. Reserved for later versions
+## 11. Durable execution: `checkpoint`
 
-`checkpoint` (durable replay of completed host calls), qualified imports,
-generics in user code, closures, nested budgets, memory/token/cost budgets,
-LSP.
+```zal
+workflow release(repo: Str) -> Result<Str, Str> requires tool.build, tool.deploy {
+    let artifact = checkpoint "build" { build(repo) }?
+    let url = checkpoint "deploy" { deploy(artifact) }?
+    Ok(url)
+}
+```
+
+`checkpoint "name" { body }` has the type of its body. The body is compiled
+like a `retry` body (§7 rule 1–2): its own function, outer variables captured
+read-only, `return` and `?` leave the body. Names are 1–64 characters from
+`A-Z a-z 0-9 _ - .`. `checkpoint` is not allowed in `fn` (pure functions have
+nothing to journal).
+
+**Durable runs.** A run becomes durable when the host gives it a run id and a
+journal (`zal run … --run-id <id> --journal <dir>`; embedders call
+`Vm::set_journal`). Then:
+
+1. On entry, the VM computes the checkpoint's *step key* (below). If the
+   journal holds the key, the stored result is decoded by the body's type and
+   returned; the body does not run, so none of its host calls happen again.
+2. Otherwise the body runs. When it returns, its result (an `Err` too) is
+   written to the journal *before* the run continues. A checkpoint whose body
+   trapped or was cancelled is not journaled and runs again on resume.
+3. Without a journal, `checkpoint` just runs its body.
+
+**Step keys** are `name#n`, where `n` counts earlier checkpoints of the same
+name in the same scope: `deploy#0`, `deploy#1`, … in a loop. A checkpoint body
+is a scope named by its key (`outer#0/inner#0`); a fiber started by
+`parallel`, `race`, `timeout`, `spawn` or the automatic parallelization of §7.1
+is a scope named by its parent scope and spawn index (`@1/notify#0`,
+`outer#0/@0/p#0`). Keys thus
+depend only on each fiber's own control flow, never on scheduling order, and a
+replayed body (which spawns nothing) does not shift later keys.
+
+**Journal.** A journal maps `(run_id, key)` to the result as JSON of the
+body's declared type (§9 rules). The first entry of a run, `$run`, binds it to
+a fingerprint of the program, the entry and its arguments; resuming with a
+different program or arguments is refused. Run ids are 1–128 characters from
+`A-Z a-z 0-9 . _ -`, not starting with `.`. The reference file store writes
+`<dir>/<run_id>.jsonl`, one `{"key":…,"value":…}` line per checkpoint, appended
+with a single write and `fsync` before the run continues; a torn last line from
+a crash is dropped (and the file rewritten via temp file, `fsync` and atomic
+rename), damage elsewhere is reported. Checkpoint results may not contain
+`Secret` or `Task` values (compile error; the VM refuses at run time as well).
+
+### 11.1 Replay safety
+
+On resume the code *outside* checkpoint bodies runs again. It must take the
+same path, or the run would reach other step keys. A function is **durable**
+when its code outside checkpoint bodies reaches a checkpoint, directly or
+through calls and concurrent blocks. In durable functions, and in every
+function they call or spawn outside a checkpoint body, the compiler rejects:
+
+| Construct | Why |
+|---|---|
+| extern call (any kind except `secret`) | it would run again on every resume |
+| `now_ms()` | returns a different value on resume |
+| `sleep(d)` | would wait again on every resume |
+| `race`, `timeout`, `await_any` | outcome depends on timing |
+
+Inside a checkpoint body everything is allowed: the body's result is
+journaled, so its side effects happen once (a body that itself contains
+checkpoints is durable and follows the same rule). `secret` externs are allowed
+everywhere: reading a secret has no side effect, and its opaque value cannot
+steer control flow (§12). `retry` is allowed; wrap the step it retries in a
+checkpoint. The diagnostic names the construct and the durable function, and
+`zal check --json` suggests the checkpoint to add.
+
+## 12. Secrets: `Secret<T>` and `secret.*`
+
+```zal
+extern secret api_key() -> Secret<Str>
+extern tool call_api(key: Secret<Str>, body: Str) -> Result<Str, Str>
+
+workflow post(text: Str) -> Result<Str, Str> requires secret.api_key, tool.call_api {
+    call_api(api_key(), text)
+}
+```
+
+A secret enters a run only through an `extern secret`, so it needs the effect
+`secret.<name>` and the broker's grant (fail closed, §9). `Secret<T>` is
+opaque: it unifies only with `Secret<T>`, has no fields, no operators and no
+patterns other than a binding. The checker rejects every way a secret could
+become visible:
+
+- `str`, `print`, `json_str`, `json_get_str` of a value containing a secret;
+- `+` (concatenation) and comparisons (`== != < <= > >=`) on secrets;
+- passing a secret where a parameter is not declared `Secret<T>` (extern, task
+  or `fn`);
+- a workflow parameter or result containing a secret (arguments and results
+  cross the run boundary in clear);
+- a checkpoint result containing a secret (journals are plain data);
+- a record field or enum payload of a secret type.
+
+Secrets may be bound with `let`, passed to and returned from tasks and `fn`s,
+captured by concurrent blocks, and kept in `Option`, `Result`, tuples and
+lists. At run time a secret is a separate value kind: `Debug`, `Display`,
+`str` and every JSON conversion except the host argument path print
+`<redacted>`; errors that would quote JSON of a secret-typed value omit it; the
+VM refuses to journal a secret; its bytes are zeroed when the last reference
+drops (copies made by the JSON layer at the host boundary are outside the
+VM's control). Secrets never occur in IR constants: there is no literal for
+them.
+
+## 13. Reserved for later versions
+
+Qualified imports, generics in user code, closures, nested budgets,
+memory/token/cost budgets, LSP.

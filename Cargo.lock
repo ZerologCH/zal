@@ -1191,7 +1191,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zal-aot"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
  "zal-ir",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "zal-backend-cranelift"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "zal-backend-x64"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "libc",
  "serde_json",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "zal-cli"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
  "zal-backend-cranelift",
@@ -1239,14 +1239,14 @@ dependencies = [
 
 [[package]]
 name = "zal-compiler"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "zal-ir",
 ]
 
 [[package]]
 name = "zal-ir"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "zal-prof"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "pprof",
  "serde_json",
@@ -1265,14 +1265,14 @@ dependencies = [
 
 [[package]]
 name = "zal-rt"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zal-vm"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
  "zal-compiler",

@@ -32,6 +32,7 @@ Complete: `01_skeleton.zal`.
 | `Result<T, E>` | `Ok(x)`, `Err(e)` |
 | `(A, B)` | tuple; `t.0`; `let (a, b) = t` |
 | `Task<T>` | from `spawn`; do not name a record `Task` |
+| `Secret<T>` | from `extern secret` only; opaque (section 10) |
 | record | `type Node = { id: Str, n: Int }`; `Node { id: "a", n: 1 }`; `node.id` |
 | enum | `enum Mode { Fast, Safe(Int) }`; `Mode.Fast`, `Mode.Safe(3)` |
 
@@ -47,6 +48,7 @@ extern tool write_file(path: Str, body: Str) -> Result<Unit, Str>
 ```
 
 - The kind is one of `tool net file secret worker deploy`. Calls need the effect `tool.read_file`.
+- `extern secret name() -> Secret<Str>` must return a `Secret` (section 10).
 - A tool's own failures are `Err` values of the declared `Result`. Infrastructure failure traps the run.
 - `readonly` promises no side effects. Only then can the compiler run calls concurrently (section 8).
 - Never call an extern from `fn`. Call it from a `task` or `workflow`.
@@ -178,7 +180,49 @@ Write sequentially. ZAL runs independent `readonly` calls concurrently.
 
 Complete: `05_readonly_fanout.zal`.
 
-## 9. Common mistakes
+## 9. Durable workflows: checkpoint
+
+Wrap every side effect of a long workflow in `checkpoint "step" { ... }`. Run it with
+`zal run ... --run-id <id> --journal <dir>`; after a crash the same command resumes and
+replays finished steps instead of calling their tools again.
+
+```text
+fragment
+let a = checkpoint "build" { build(repo) }?       // type of the body: Result<Artifact, Str>
+for r in regions {
+    let url = checkpoint "deploy" { deploy(a, r) }? // keys deploy#0, deploy#1, ...
+    urls = push(urls, url)
+}
+```
+
+- The body is its own block like `retry`: outer variables are read-only, `return`/`?` leave the body.
+- Outside checkpoints of such a workflow, these are compile errors: tool calls, `now_ms()`, `sleep`, `race`, `timeout`, `await_any`. Move them into a checkpoint. `extern secret` calls are fine anywhere.
+- A checkpoint may not return a `Secret` or a `Task`. Not allowed in `fn`.
+- Names: letters, digits, `_ - .` (no spaces, no `#`).
+
+Complete: `07_durable.zal`.
+
+## 10. Secrets
+
+```text
+fragment
+extern secret api_key() -> Secret<Str>
+extern tool call_api(key: Secret<Str>, body: Str) -> Result<Str, Str>
+...
+    requires secret.api_key, tool.call_api
+{
+    let key = api_key()
+    call_api(key, body)
+}
+```
+
+- Pass a secret only to parameters declared `Secret<T>` (tools, tasks, `fn`s).
+- Never `str(key)`, `"Bearer " + key`, `print(key)`, `key == x`. Let the tool build the header.
+- A workflow cannot take or return a secret; records and enums cannot hold one.
+
+Complete: `08_secret.zal`.
+
+## 11. Common mistakes
 
 Messages are copied from `zal check` output, the wording of `compiler/src/check.rs` and `tests/golden/errors/*.zal`. The `file:line:` prefix is omitted.
 
@@ -206,8 +250,14 @@ Messages are copied from `zal check` output, the wording of `compiler/src/check.
 | `expected an expression, found `=`` | `xs[0] = 3` | `xs = set(xs, 0, 3)` |
 | `expected an expression, found keyword `mut`` | `mut x = 1` | `let mut x = 1` |
 | *(no error)* | `push(xs, 1)` without assignment: the list is discarded | `xs = push(xs, 1)` |
+| `` call of `deploy` in durable `w` is not replay-safe: it would run again on resume; move it into a `checkpoint` block `` | tool call outside a checkpoint in a workflow that has checkpoints | `checkpoint "deploy" { deploy(x) }` |
+| `` `now_ms()` in durable `w` is not replay-safe: it returns a different value on resume; ... `` | time read outside a checkpoint | `let t = checkpoint "start" { now_ms() }` |
+| `` `str` would reveal a secret (`Secret<Str>`): ... `` | converting a secret to text | pass it to a `Secret<Str>` parameter |
+| `` `+` cannot use a secret (`Secret<Str>`): ... `` | `"Bearer " + key` | let the tool add the prefix |
+| `` argument 1 of `post` expects `Str`, found `Secret<Str>`: a secret can only be passed to a parameter declared `Secret<T>` `` | secret into a plain parameter | declare the parameter `Secret<Str>` |
+| `` checkpoint `k` cannot return a secret (`Secret<Str>`): ... `` | secret as a checkpoint result | fetch the secret after the checkpoint |
 
-## 10. Pre-submit checklist
+## 12. Pre-submit checklist
 
 1. `module` is the first line.
 2. Every tool and task called is in `requires` (transitively).
@@ -215,9 +265,11 @@ Messages are copied from `zal check` output, the wording of `compiler/src/check.
 4. Reassigned variables are `let mut`. No `xs[i] = v`.
 5. `?` only inside functions returning `Result` with the same `E`.
 6. Every `match` is exhaustive. Every `map_get`/`get` result is matched.
-7. Run `zal check file.zal`.
+7. With checkpoints: every tool call of the workflow sits inside a checkpoint.
+8. Secrets only flow into `Secret<T>` parameters.
+9. Run `zal check file.zal`.
 
-## 11. Worked example
+## 13. Worked example
 
 A research step: three readonly reads, a readonly grep, a summary through a tool. Each tool is declared, the workflow lists them in `requires`, and the budget bounds the run. The three reads are written one after another and run concurrently (section 8).
 

@@ -33,17 +33,23 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 
 ## Status
 
-Version 0.1, stage 0, working and tested:
+Version 0.2.0-dev, stage 0, working and tested:
 
-- compiler (types, effects, capabilities), IR v1 with verifier, VM;
+- compiler (types, effects, capabilities), IR v1/v2 with verifier, VM;
+- **durable workflows** (0.2): `checkpoint "step" { ... }` journals completed
+  steps and replays them on resume (`zal run --run-id <id> --journal <dir>`),
+  with a static replay-safety check and host protocol v2 (SPEC §11);
+- **secrets** (0.2): `Secret<T>` from `extern secret` through the broker,
+  statically leak-checked and redacted at run time (SPEC §12);
 - primary backends: the **VM** and **Cranelift** machine code (`--backend
   cranelift`, JIT or AOT via `zal build … --backend cranelift -o app` against
-  `libzal_aot.a`, `cargo build --release -p zal-aot`);
+  `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2
+  feature identically (differential crash/resume tests);
 - ZAL's **own x86-64 code generator** (`--backend x64`: own encoder, W^X JIT
   memory, own ELF object writer) is **optional and frozen at 0.1**: it keeps
-  running 0.1 programs and gets no new language features. The older `zal
-  native` (Rust source on `zal-rt`) remains only as a frozen reference
-  backend;
+  running 0.1 programs and refuses IR v2 programs (`checkpoint`, `Secret<T>`)
+  with a clear error. The older `zal native` (Rust source on `zal-rt`) is a
+  frozen reference backend as well;
 - automatic parallelization of independent `readonly` tool calls;
 - `zal fmt`, `zal check --json` with fix hints, agent cheat sheet
   (docs/AGENTS.md) — 7 of 8 agent tasks written correctly on the first try by
@@ -76,6 +82,17 @@ cargo test                                   # full suite
 $Z native examples/dag_pipeline.zal          # native binary (prints its path)
 $Z fmt examples/dag_pipeline.zal             # canonical formatting
 $Z check --json examples/build_verify.zal    # machine-readable diagnostics
+
+# durable run: crash in the second deploy, then resume (build/test are replayed)
+J=$(mktemp -d)
+$Z run examples/durable_deploy.zal --entry release --args '["shop", ["eu-west", "us-east"]]' \
+       --mock examples/durable_deploy.crash.mock.json --policy examples/durable_deploy.policy.json \
+       --run-id rel-42 --journal $J --stats      # fails: mock crash in `deploy`
+$Z run examples/durable_deploy.zal --entry release --args '["shop", ["eu-west", "us-east"]]' \
+       --mock examples/durable_deploy.mock.json --policy examples/durable_deploy.policy.json \
+       --run-id rel-42 --journal $J --stats      # resumes: 3 checkpoints replayed
+$Z run examples/secret_api_call.zal --entry post_status --args '["deployed"]' \
+       --mock examples/secret_api_call.mock.json --policy examples/secret_api_call.policy.json
 ```
 
 Without `--policy` nothing is granted and a run with effects is refused.

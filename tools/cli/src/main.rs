@@ -17,7 +17,7 @@ use zal_vm::host::{JsonlHost, MockHost, PolicyBroker};
 use zal_vm::value::{from_json, to_json};
 use zal_vm::{Broker, FileJournalStore, Host, Vm};
 
-const USAGE: &str = "zal 0.1 — ZeroLog Agent Language (stage-0)
+const USAGE: &str = "zal 0.2 — ZeroLog Agent Language (stage-0)
 
 usage:
   zal check <file.zal> [--json]              type/effect-check a program (--json: one diagnostic per line, with fix hints)

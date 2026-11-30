@@ -14,20 +14,23 @@ checking; IR v1 with a verifier; VM with structured concurrency and budgets;
 JSONL host protocol; Cranelift and native x86-64 backends; `zal fmt` and
 `zal check --json`. Details in the changelog.
 
-## 0.2: durable workflows
+## 0.2: durable workflows (implemented, 0.2.0-dev)
 
 The goal is workflows that survive a crash or restart without repeating work
-that already finished.
+that already finished. All of this is implemented on the main branch and
+listed in the changelog; it ships with the 0.2.0 release.
 
-- `checkpoint`: journal the results of completed host calls per run and replay
+- `checkpoint`: journal the results of completed steps per run and replay
   them on resume, so a restarted workflow continues where it stopped
   (SPEC §11).
-- Replay safety checks: the compiler flags calls that make a function
-  non-replayable (for example `now_ms()`) inside checkpointed code.
+- Replay safety checks: the compiler rejects calls that make durable code
+  non-replayable (host calls, `now_ms()`, `sleep`, `race`, `timeout`,
+  `await_any`) outside checkpoints (SPEC §11.1).
 - A reference journal store on the local file system, behind a small storage
-  interface so hosts can plug in their own.
+  interface (`JournalStore`) so hosts can plug in their own.
 - Host protocol v2 with run IDs and resume handshakes. The v1 protocol keeps
   working for workflows without checkpoints.
+- Also in 0.2: `Secret<T>` and the `secret.*` effect (SPEC §12, SECURITY.md).
 
 ## 0.3: editor support and modules
 
