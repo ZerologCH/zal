@@ -7,6 +7,7 @@
 
 pub mod alloc;
 pub mod host;
+pub mod journal;
 pub mod native;
 mod rt;
 pub mod value;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use zal_ir::{Budget, Builtin, Const, Op, Program};
 
 pub use host::{Broker, Host, MockHost, PolicyBroker, Reply};
+pub use journal::{FileJournalStore, InMemoryJournalStore, JournalEntry, JournalStore};
 pub use native::{
     JitModule, NativeBackend, NativeFn, ZalCtx, ZAL_EXIT_CALL, ZAL_EXIT_DONE, ZAL_EXIT_RET, ZAL_EXIT_SUSPEND, ZAL_EXIT_TRAP, ZAL_JUMP,
 };
