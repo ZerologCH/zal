@@ -1,0 +1,11 @@
+module examples.durable_demo
+
+extern tool upper(text: Str) -> Result<Str, Str>
+
+workflow demo() -> Result<Str, Str>
+    requires tool.upper
+{
+    let a = checkpoint "left" { upper("left") }?
+    let b = checkpoint "right" { upper("right") }?
+    Ok(a + "+" + b)
+}

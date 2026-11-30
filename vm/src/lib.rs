@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use zal_ir::{Budget, Builtin, Const, Op, Program};
 
-pub use host::{Broker, Host, MockHost, PolicyBroker, Reply};
+pub use host::{Broker, CallCtx, Host, MockHost, PolicyBroker, Reply, RunInfo};
 pub use journal::{FileJournalStore, InMemoryJournalStore, JournalEntry, JournalStore};
 pub use native::{
     JitModule, NativeBackend, NativeFn, ZalCtx, ZAL_EXIT_CALL, ZAL_EXIT_DONE, ZAL_EXIT_RET, ZAL_EXIT_SUSPEND, ZAL_EXIT_TRAP, ZAL_JUMP,
@@ -336,7 +336,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     }
 
     /// Bind the journal to this program, entry and arguments (a resumed run
-    /// must be the same run).
+    /// must be the same run), then do the host's v2 handshake.
     fn begin_durable(&mut self, entry: &str, args: &[Value], fidx: u32) -> Result<(), RunError> {
         let Some(d) = self.durable.as_mut() else { return Ok(()) };
         let f = &self.prog.functions[fidx as usize];
@@ -356,7 +356,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             None => d.store.put(&d.run_id, RUN_KEY, JournalEntry { value: me }).map_err(jerr)?,
         }
-        Ok(())
+        let completed: Vec<String> = d.store.list(&d.run_id).map_err(jerr)?.into_iter().map(|(k, _)| k).filter(|k| k != RUN_KEY).collect();
+        self.host
+            .start_run(&RunInfo { run_id: &d.run_id, completed: &completed })
+            .map_err(|m| RunError { msg: m, trace: vec![] })
     }
 
     /// `CkptEnter`: (replayed value, true) on a journal hit, else (step key, false).
@@ -828,7 +831,14 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             .map_err(|m| RunError { msg: format!("capability denied for `{}`: {m}", ext.name), trace: vec![] })?;
         let id = self.next_call;
         self.next_call += 1;
-        match self.host.call(id, ext, args, self.prog) {
+        let reply = match &self.durable {
+            None => self.host.call(id, ext, args, self.prog),
+            Some(d) => {
+                let cp = self.fibers[fid as usize].dscope.last().map(|s| &*s.prefix).filter(|p| !p.is_empty());
+                self.host.call_ctx(id, ext, args, self.prog, &CallCtx { run_id: &d.run_id, checkpoint: cp })
+            }
+        };
+        match reply {
             Reply::Done(Ok(v)) => Ok(Some(v)),
             Reply::Done(Err(m)) => trap(format!("host failure in `{}`: {m}", ext.name)),
             Reply::Pending => {

@@ -1,9 +1,15 @@
-//! Host ABI v1: how the VM reaches tools, and how capabilities are authorized.
+//! Host ABI: how the VM reaches tools, and how capabilities are authorized.
 //!
 //! The VM never executes a side effect itself. Every `extern` call goes
 //! through `Broker::authorize` (the external policy authority, fail-closed) and
 //! then through `Host::call`. Both are traits so an embedding host can plug in its
 //! own tool proxy / policy service while tests use in-process doubles.
+//!
+//! Host protocol v2 (durable runs only) adds `Host::start_run`, a handshake
+//! with the run id and the already journaled step keys, and `Host::call_ctx`,
+//! which tells the host the run id and the enclosing checkpoint of each call
+//! (an idempotency key for tools). Both have defaults that fall back to v1,
+//! so existing hosts keep working unchanged for runs without a journal.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -22,6 +28,21 @@ use zal_ir::{Extern, Program, Ty};
 
 use crate::value::{from_json, to_json, zero, Value};
 
+/// Facts of a durable run, given to the host before anything executes.
+pub struct RunInfo<'a> {
+    pub run_id: &'a str,
+    /// Step keys already in the journal (they will be replayed, not run).
+    pub completed: &'a [String],
+}
+
+/// Where a host call comes from in a durable run.
+pub struct CallCtx<'a> {
+    pub run_id: &'a str,
+    /// Key of the innermost checkpoint (or spawned branch) the call runs in;
+    /// None at the top level of the entry function.
+    pub checkpoint: Option<&'a str>,
+}
+
 pub enum Reply {
     Done(Result<Value, String>),
     Pending,
@@ -34,6 +55,15 @@ pub trait Host {
     /// Wait for completions until `until` (None = until at least one completes).
     fn poll(&mut self, until: Option<Instant>, prog: &Program) -> Vec<(u64, Result<Value, String>)>;
     fn cancel(&mut self, id: u64);
+    /// Host protocol v2 handshake at the start of a durable run. The default
+    /// accepts (in-process hosts need no handshake).
+    fn start_run(&mut self, _run: &RunInfo) -> Result<(), String> {
+        Ok(())
+    }
+    /// `call` with the durable-run context; the default ignores it.
+    fn call_ctx(&mut self, id: u64, ext: &Extern, args: Vec<Value>, prog: &Program, _ctx: &CallCtx) -> Reply {
+        self.call(id, ext, args, prog)
+    }
 }
 
 pub trait Broker {
@@ -292,12 +322,19 @@ impl Host for MockHost {
 /// Request:  `{"id":1,"tool":"build","effect":"tool.build","args":{"repo":"x"}}`
 /// Cancel:   `{"id":1,"cancel":true}`
 /// Response: `{"id":1,"ok":<value>}` or `{"id":1,"error":"<infrastructure failure>"}`
+///
+/// Protocol v2 (durable runs): first `{"hello":{"protocol":2,"run_id":"r1",
+/// "resume":true,"completed":["build#0"]}}`, answered by
+/// `{"hello":{"protocol":2}}`; then every request also carries `"run_id"`
+/// and `"checkpoint"` (innermost step key or null).
 pub struct JsonlHost {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<String>,
     pending: HashMap<u64, Ty>,
     cancelled: HashSet<u64>,
+    /// How long `start_run` waits for the v2 hello.
+    pub hello_timeout: Duration,
 }
 
 impl JsonlHost {
@@ -320,7 +357,20 @@ impl JsonlHost {
                 }
             }
         });
-        Ok(JsonlHost { child, stdin, rx, pending: HashMap::new(), cancelled: HashSet::new() })
+        Ok(JsonlHost { child, stdin, rx, pending: HashMap::new(), cancelled: HashSet::new(), hello_timeout: Duration::from_secs(10) })
+    }
+
+    fn send(&mut self, req: &J, id: u64, ext: &Extern) -> Reply {
+        if let Err(e) = writeln!(self.stdin, "{req}").and_then(|_| self.stdin.flush()) {
+            return Reply::Done(Err(format!("host pipe closed: {e}")));
+        }
+        self.pending.insert(id, ext.ret.clone());
+        Reply::Pending
+    }
+
+    fn request(id: u64, ext: &Extern, args: &[Value], prog: &Program) -> J {
+        let a: serde_json::Map<String, J> = ext.params.iter().zip(args.iter()).map(|((n, t), v)| (n.clone(), to_json(v, t, prog))).collect();
+        json!({ "id": id, "tool": ext.name, "effect": ext.effect, "args": a })
     }
 
     /// One response line. A protocol violation (bad JSON, no id, an id never
@@ -355,13 +405,31 @@ impl JsonlHost {
 
 impl Host for JsonlHost {
     fn call(&mut self, id: u64, ext: &Extern, args: Vec<Value>, prog: &Program) -> Reply {
-        let a: serde_json::Map<String, J> = ext.params.iter().zip(args.iter()).map(|((n, t), v)| (n.clone(), to_json(v, t, prog))).collect();
-        let req = json!({ "id": id, "tool": ext.name, "effect": ext.effect, "args": a });
-        if let Err(e) = writeln!(self.stdin, "{req}").and_then(|_| self.stdin.flush()) {
-            return Reply::Done(Err(format!("host pipe closed: {e}")));
+        let req = Self::request(id, ext, &args, prog);
+        self.send(&req, id, ext)
+    }
+
+    fn call_ctx(&mut self, id: u64, ext: &Extern, args: Vec<Value>, prog: &Program, ctx: &CallCtx) -> Reply {
+        let mut req = Self::request(id, ext, &args, prog);
+        req["run_id"] = json!(ctx.run_id);
+        req["checkpoint"] = json!(ctx.checkpoint);
+        self.send(&req, id, ext)
+    }
+
+    fn start_run(&mut self, run: &RunInfo) -> Result<(), String> {
+        let hello = json!({ "hello": { "protocol": 2, "run_id": run.run_id, "resume": !run.completed.is_empty(), "completed": run.completed } });
+        writeln!(self.stdin, "{hello}").and_then(|_| self.stdin.flush()).map_err(|e| format!("host pipe closed: {e}"))?;
+        let refuse = |why: String| format!("host does not speak host protocol v2 ({why}); durable runs (--run-id) need a v2 host, see SPEC §9");
+        let line = self.rx.recv_timeout(self.hello_timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => refuse(format!("no hello within {} ms", self.hello_timeout.as_millis())),
+            RecvTimeoutError::Disconnected => refuse("host exited".into()),
+        })?;
+        let j: J = serde_json::from_str(&line).map_err(|_| refuse("first line is not JSON".into()))?;
+        match j.get("hello").and_then(|h| h.get("protocol")).and_then(J::as_u64) {
+            Some(2) => Ok(()),
+            Some(v) => Err(refuse(format!("host answered protocol {v}"))),
+            None => Err(refuse("first line is not a hello".into())),
         }
-        self.pending.insert(id, ext.ret.clone());
-        Reply::Pending
     }
 
     fn poll(&mut self, until: Option<Instant>, prog: &Program) -> Vec<(u64, Result<Value, String>)> {

@@ -299,6 +299,103 @@ fn invalid_run_ids_are_refused() {
     assert!(vm.set_journal("../etc", Box::new(InMemoryJournalStore::new())).is_err());
 }
 
+/// Records the v2 handshake and call contexts on top of a mock.
+struct V2Probe {
+    inner: MockHost,
+    started: Vec<Vec<String>>,
+    ctx: Vec<(String, String, Option<String>)>,
+}
+
+impl Host for V2Probe {
+    fn call(&mut self, id: u64, ext: &zal_ir::Extern, args: Vec<Value>, prog: &zal_ir::Program) -> Reply {
+        self.inner.call(id, ext, args, prog)
+    }
+    fn poll(&mut self, until: Option<std::time::Instant>, prog: &zal_ir::Program) -> Vec<(u64, Result<Value, String>)> {
+        self.inner.poll(until, prog)
+    }
+    fn cancel(&mut self, id: u64) {
+        self.inner.cancel(id)
+    }
+    fn start_run(&mut self, run: &RunInfo) -> Result<(), String> {
+        self.started.push(run.completed.to_vec());
+        Ok(())
+    }
+    fn call_ctx(&mut self, id: u64, ext: &zal_ir::Extern, args: Vec<Value>, prog: &zal_ir::Program, ctx: &CallCtx) -> Reply {
+        self.ctx.push((ext.name.clone(), ctx.run_id.to_string(), ctx.checkpoint.map(String::from)));
+        self.inner.call(id, ext, args, prog)
+    }
+}
+
+#[test]
+fn host_sees_the_v2_handshake_and_checkpoint_keys() {
+    let src = "module t
+extern tool a() -> Int
+extern tool b() -> Int
+
+workflow w() -> Int requires tool.a, tool.b {
+    let x = checkpoint \"first\" { a() }
+    let (y, _) = parallel { checkpoint \"second\" { b() }, 1 }
+    x + y
+}
+";
+    let p = compile(src);
+    let store = InMemoryJournalStore::new();
+    let probe = || V2Probe { inner: mock(&[]), started: vec![], ctx: vec![] };
+    let mut vm = Vm::new(&p, probe(), grants(&["tool.a", "tool.b"]));
+    vm.set_journal("v2", Box::new(store.clone())).unwrap();
+    vm.run("w", vec![]).unwrap();
+    assert_eq!(vm.host.started, [Vec::<String>::new()]);
+    assert_eq!(
+        vm.host.ctx,
+        [("a".to_string(), "v2".to_string(), Some("first#0".to_string())), ("b".to_string(), "v2".to_string(), Some("@0/second#0".to_string()))]
+    );
+    // Resume: the handshake lists both completed steps.
+    let mut vm = Vm::new(&p, probe(), grants(&["tool.a", "tool.b"]));
+    vm.set_journal("v2", Box::new(store.clone())).unwrap();
+    vm.run("w", vec![]).unwrap();
+    assert_eq!(vm.host.started, [vec!["first#0".to_string(), "@0/second#0".to_string()]]);
+    assert!(vm.host.ctx.is_empty());
+
+    // Without a journal the v1 path is used: no handshake, no context.
+    let mut vm = Vm::new(&p, probe(), grants(&["tool.a", "tool.b"]));
+    vm.run("w", vec![]).unwrap();
+    assert!(vm.host.started.is_empty() && vm.host.ctx.is_empty());
+}
+
+#[test]
+fn jsonl_host_v2_handshake_and_request_fields() {
+    let src = "module t\nextern tool up(s: Str) -> Result<Str, Str>\nworkflow w() -> Result<Str, Str> requires tool.up { checkpoint \"up\" { up(\"x\") } }";
+    let p = compile(src);
+    let log = std::env::temp_dir().join(format!("zal-v2-{}-handshake.log", std::process::id()));
+    let script = format!(
+        "read h; echo \"$h\" > {0}; echo '{{\"hello\":{{\"protocol\":2}}}}'; read r; echo \"$r\" >> {0}; echo '{{\"id\":1,\"ok\":{{\"ok\":\"X\"}}}}'; sleep 5",
+        log.display()
+    );
+    let host = zal_vm::host::JsonlHost::spawn(&script).unwrap();
+    let mut vm = Vm::new(&p, host, grants(&["tool.up"]));
+    vm.set_journal("jsonl-1", Box::new(InMemoryJournalStore::new())).unwrap();
+    assert_eq!(vm.run("w", vec![]).unwrap(), ok(s("X")));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0], json!({"hello": {"protocol": 2, "run_id": "jsonl-1", "resume": false, "completed": []}}));
+    assert_eq!(lines[1]["run_id"], "jsonl-1");
+    assert_eq!(lines[1]["checkpoint"], "up#0");
+    assert_eq!(lines[1]["tool"], "up");
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn a_v1_host_is_refused_for_durable_runs() {
+    let p = compile(SHIP);
+    for (script, why) in [("read h; echo '{\"id\":1,\"ok\":1}'; sleep 5", "not a hello"), ("read h; sleep 5", "no hello within")] {
+        let mut host = zal_vm::host::JsonlHost::spawn(script).unwrap();
+        host.hello_timeout = Duration::from_millis(300);
+        let mut vm = Vm::new(&p, host, grants(&["tool.build", "tool.deploy"]));
+        vm.set_journal("v1", Box::new(InMemoryJournalStore::new())).unwrap();
+        let e = vm.run("ship", vec![s("r")]).unwrap_err();
+        assert!(e.msg.contains("does not speak host protocol v2") && e.msg.contains(why), "{}", e.msg);
+    }
+}
+
 #[test]
 fn checkpoint_rules() {
     let head = "module t\nextern tool t() -> Int\n";
