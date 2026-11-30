@@ -1,0 +1,102 @@
+{
+  "id": "03_parallel",
+  "title": "Parallel test fan-out",
+  "category": "concurrency",
+  "difficulty": "easy",
+  "prompt": "Write `test_all(pkgs)`: run `run_tests` for every package concurrently (spawn/join, at most 4 in parallel, 10 minute budget) and return the packages whose tests failed (`Ok(false)`), in input order. The first tool error (in input order) ends the workflow with that error.",
+  "interface": "extern tool run_tests(pkg: Str) -> Result<Bool, Str> readonly\nworkflow test_all(pkgs: List<Str>) -> Result<List<Str>, Str>",
+  "cases": [
+    {
+      "name": "all pass",
+      "entry": "test_all",
+      "args": [
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "run_tests": {
+            "result": {
+              "ok": true
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.run_tests"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": []
+        }
+      }
+    },
+    {
+      "name": "all fail",
+      "entry": "test_all",
+      "args": [
+        [
+          "a",
+          "b"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "run_tests": {
+            "result": {
+              "ok": false
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.run_tests"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": [
+            "a",
+            "b"
+          ]
+        }
+      }
+    },
+    {
+      "name": "tool error",
+      "entry": "test_all",
+      "args": [
+        [
+          "a",
+          "b"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "run_tests": {
+            "result": {
+              "ok": true
+            },
+            "fail_first": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.run_tests"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "mock failure"
+        }
+      }
+    }
+  ]
+}

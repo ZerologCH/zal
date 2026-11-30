@@ -1,0 +1,163 @@
+{
+  "id": "19_durable_saga",
+  "title": "Saga with compensation",
+  "category": "durable",
+  "difficulty": "hard",
+  "prompt": "Write a durable `order(id)`: reserve (checkpoint \"reserve\"), charge (checkpoint \"charge\"), ship the reservation (checkpoint \"ship\"). On success return \"shipped <tracking>\". If shipping fails, refund the payment (checkpoint \"refund\") and release the reservation (checkpoint \"release\"), then return Err(\"shipping failed (<error>); <refund result>; <release result>\").",
+  "interface": "extern tool reserve(order: Str) -> Result<Str, Str>\nextern tool charge(order: Str) -> Result<Str, Str>\nextern tool ship(reservation: Str) -> Result<Str, Str>\nextern tool refund(payment: Str) -> Result<Str, Str>\nextern tool release(reservation: Str) -> Result<Str, Str>\nworkflow order(id: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "shipped",
+      "entry": "order",
+      "args": [
+        "o1"
+      ],
+      "mock": {
+        "tools": {
+          "reserve": {
+            "suffix": "-R"
+          },
+          "charge": {
+            "suffix": "-P"
+          },
+          "ship": {
+            "suffix": "-S"
+          },
+          "refund": {
+            "suffix": " refunded"
+          },
+          "release": {
+            "suffix": " released"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.reserve",
+          "tool.charge",
+          "tool.ship",
+          "tool.refund",
+          "tool.release"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "shipped o1-R-S"
+        }
+      }
+    },
+    {
+      "name": "compensated",
+      "entry": "order",
+      "args": [
+        "o1"
+      ],
+      "mock": {
+        "tools": {
+          "reserve": {
+            "suffix": "-R"
+          },
+          "charge": {
+            "suffix": "-P"
+          },
+          "ship": {
+            "result": {
+              "err": "no courier"
+            }
+          },
+          "refund": {
+            "suffix": " refunded"
+          },
+          "release": {
+            "suffix": " released"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.reserve",
+          "tool.charge",
+          "tool.ship",
+          "tool.refund",
+          "tool.release"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "shipping failed (no courier); o1-P refunded; o1-R released"
+        }
+      }
+    },
+    {
+      "name": "crash during refund, resume",
+      "entry": "order",
+      "args": [
+        "o1"
+      ],
+      "policy": {
+        "grant": [
+          "tool.reserve",
+          "tool.charge",
+          "tool.ship",
+          "tool.refund",
+          "tool.release"
+        ]
+      },
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "reserve": {
+                "suffix": "-R"
+              },
+              "charge": {
+                "suffix": "-P"
+              },
+              "ship": {
+                "result": {
+                  "err": "no courier"
+                }
+              },
+              "refund": {
+                "suffix": " refunded",
+                "crash_first": 1
+              },
+              "release": {
+                "suffix": " released"
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `refund`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "reserve": {
+                "suffix": "-R"
+              },
+              "charge": {
+                "suffix": "-P2"
+              },
+              "ship": {
+                "suffix": "-S"
+              },
+              "refund": {
+                "suffix": " refunded"
+              },
+              "release": {
+                "suffix": " released"
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "err": "shipping failed (no courier); o1-P refunded; o1-R released"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

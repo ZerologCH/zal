@@ -1,0 +1,13 @@
+module eval.repair_capability
+
+extern tool run_backup(db: Str) -> Result<Str, Str>
+extern tool notify(channel: Str, text: Str) -> Result<Str, Str>
+
+workflow nightly(db: Str) -> Result<Str, Str>
+    requires tool.run_backup, tool.notify
+    budget { timeout: 30min, max_tool_calls: 4 }
+{
+    let archive = run_backup(db)?
+    notify("#ops", "backup of " + db + " stored as " + archive)?
+    Ok(archive)
+}

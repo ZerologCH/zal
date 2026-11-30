@@ -1,0 +1,21 @@
+module eval.validate_plan
+
+// Validate an execution plan before running it; return the total minutes.
+type Step = { name: Str, minutes: Int, after: Str }
+
+fn validate(steps: List<Step>) -> Result<Int, Str> {
+    ensure len(steps) > 0, "empty plan"
+    let mut seen: Map<Bool> = map_new()
+    let mut total = 0
+    for s in steps {
+        ensure !map_has(seen, s.name), "duplicate step `" + s.name + "`"
+        ensure s.minutes > 0, "step `" + s.name + "` needs a positive duration"
+        if s.after != "" {
+            ensure map_has(seen, s.after), "step `" + s.name + "` runs after unknown step `"
+                + s.after + "`"
+        }
+        seen = map_set(seen, s.name, true)
+        total = total + s.minutes
+    }
+    Ok(total)
+}

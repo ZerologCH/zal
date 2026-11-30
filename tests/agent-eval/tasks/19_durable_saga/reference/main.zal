@@ -1,0 +1,26 @@
+module eval.durable_saga
+
+// Order saga: reserve stock, charge, ship. If shipping fails, refund and
+// release the stock. Every step and every compensation is journaled.
+extern tool reserve(order: Str) -> Result<Str, Str>
+extern tool charge(order: Str) -> Result<Str, Str>
+extern tool ship(reservation: Str) -> Result<Str, Str>
+extern tool refund(payment: Str) -> Result<Str, Str>
+extern tool release(reservation: Str) -> Result<Str, Str>
+
+workflow order(id: Str) -> Result<Str, Str>
+    requires tool.reserve, tool.charge, tool.ship, tool.refund, tool.release
+    budget { timeout: 10min, max_tool_calls: 20 }
+{
+    let res = checkpoint "reserve" { reserve(id) }?
+    let pay = checkpoint "charge" { charge(id) }?
+    let shipped = checkpoint "ship" { ship(res) }
+    match shipped {
+        Ok(tracking) => Ok("shipped " + tracking)
+        Err(e) => {
+            let r = checkpoint "refund" { refund(pay) }?
+            let s = checkpoint "release" { release(res) }?
+            Err("shipping failed (" + e + "); " + r + "; " + s)
+        }
+    }
+}

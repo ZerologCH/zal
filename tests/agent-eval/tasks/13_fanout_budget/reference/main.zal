@@ -1,0 +1,20 @@
+module eval.fanout_budget
+
+// Fetch many pages concurrently inside a budget; failed pages are skipped.
+extern tool fetch(url: Str) -> Result<Str, Str> readonly
+
+workflow crawl(urls: List<Str>) -> Result<Int, Str>
+    requires tool.fetch
+    budget { timeout: 1min, max_parallel: 3, max_tool_calls: 8 }
+{
+    let mut tasks: List<Task<Result<Str, Str>>> = []
+    for u in urls { tasks = push(tasks, spawn fetch(u)) }
+    let mut chars = 0
+    for r in join(tasks) {
+        match r {
+            Ok(body) => { chars = chars + len(body) }
+            Err(_) => {}
+        }
+    }
+    Ok(chars)
+}

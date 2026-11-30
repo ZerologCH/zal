@@ -1,0 +1,108 @@
+{
+  "id": "26_repair_replay",
+  "title": "Repair: replay-unsafe call",
+  "category": "diagnostics",
+  "difficulty": "medium",
+  "prompt": "The ZAL program below does not compile; `zal check --json` output follows. Fix it with the smallest change that keeps the intended behaviour, and return every file.",
+  "interface": "keep the interface of broken/main.zal",
+  "cases": [
+    {
+      "name": "bring up",
+      "entry": "bring_up",
+      "args": [
+        "web"
+      ],
+      "mock": {
+        "tools": {
+          "provision": {
+            "suffix": "-host"
+          },
+          "configure": {
+            "suffix": ":conf"
+          },
+          "register": {
+            "result": {
+              "ok": "id-1"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.provision",
+          "tool.configure",
+          "tool.register"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "web-host web-host:conf id-1"
+        }
+      }
+    },
+    {
+      "name": "crash at register, resume",
+      "entry": "bring_up",
+      "args": [
+        "web"
+      ],
+      "policy": {
+        "grant": [
+          "tool.provision",
+          "tool.configure",
+          "tool.register"
+        ]
+      },
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "provision": {
+                "suffix": "-host"
+              },
+              "configure": {
+                "suffix": ":conf"
+              },
+              "register": {
+                "result": {
+                  "ok": "id-1"
+                },
+                "crash_first": 1
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `register`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "provision": {
+                "suffix": "-other"
+              },
+              "configure": {
+                "suffix": ":conf"
+              },
+              "register": {
+                "result": {
+                  "ok": "id-1"
+                }
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": "web-host web-host:conf id-1"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "broken": {
+    "code": "durable",
+    "message": "is not replay-safe",
+    "hint": "wrap the call in `checkpoint"
+  }
+}

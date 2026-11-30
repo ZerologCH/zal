@@ -1,0 +1,21 @@
+module eval.secret_durable
+
+// Durable sync with a database password: the password is fetched again after
+// a resume (secrets are never journaled); only plain results are journaled.
+extern secret db_password() -> Secret<Str>
+extern tool export_rows(password: Secret<Str>, table: Str) -> Result<Int, Str>
+extern tool upload(table: Str, rows: Int) -> Result<Str, Str>
+
+workflow sync(tables: List<Str>) -> Result<List<Str>, Str>
+    requires secret.db_password, tool.export_rows, tool.upload
+    budget { timeout: 10min, max_tool_calls: 20 }
+{
+    let pw = db_password()
+    let mut out: List<Str> = []
+    for t in tables {
+        let rows = checkpoint "export" { export_rows(pw, t) }?
+        let url = checkpoint "upload" { upload(t, rows) }?
+        out = push(out, url)
+    }
+    Ok(out)
+}

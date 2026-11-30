@@ -1,0 +1,151 @@
+{
+  "id": "04_dag",
+  "title": "Build DAG with parallel checks",
+  "category": "concurrency",
+  "difficulty": "medium",
+  "prompt": "Write `pipeline(repo)`: build once, then run test and lint in parallel on the artifact. A tool error counts as a failed check. If tests fail return Err(\"tests failed\"), if lint fails Err(\"lint failed\") (tests are checked first); otherwise package the artifact and return the package id. Budget: 10 minutes, 2 in parallel, 10 tool calls.",
+  "interface": "type Artifact = { id: Str, size: Int }\nextern tool build(repo: Str) -> Result<Artifact, Str>\nextern tool test(a: Artifact) -> Result<Bool, Str>\nextern tool lint(a: Artifact) -> Result<Bool, Str>\nextern tool package(a: Artifact) -> Result<Str, Str>\nworkflow pipeline(repo: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "green",
+      "entry": "pipeline",
+      "args": [
+        "repo"
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "result": {
+              "ok": {
+                "id": "art",
+                "size": 3
+              }
+            }
+          },
+          "test": {
+            "result": {
+              "ok": true
+            }
+          },
+          "lint": {
+            "result": {
+              "ok": true
+            }
+          },
+          "package": {
+            "result": {
+              "ok": "pkg-1"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.lint",
+          "tool.package"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "pkg-1"
+        }
+      }
+    },
+    {
+      "name": "lint fails",
+      "entry": "pipeline",
+      "args": [
+        "repo"
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "result": {
+              "ok": {
+                "id": "art",
+                "size": 3
+              }
+            }
+          },
+          "test": {
+            "result": {
+              "ok": true
+            }
+          },
+          "lint": {
+            "result": {
+              "ok": false
+            }
+          },
+          "package": {
+            "result": {
+              "ok": "pkg-1"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.lint",
+          "tool.package"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "lint failed"
+        }
+      }
+    },
+    {
+      "name": "test tool error",
+      "entry": "pipeline",
+      "args": [
+        "repo"
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "result": {
+              "ok": {
+                "id": "art",
+                "size": 3
+              }
+            }
+          },
+          "test": {
+            "result": {
+              "err": "runner down"
+            }
+          },
+          "lint": {
+            "result": {
+              "ok": true
+            }
+          },
+          "package": {
+            "result": {
+              "ok": "pkg-1"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.lint",
+          "tool.package"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "tests failed"
+        }
+      }
+    }
+  ]
+}

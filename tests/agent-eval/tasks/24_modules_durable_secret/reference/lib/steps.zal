@@ -1,0 +1,17 @@
+module lib.steps
+
+pub extern secret admin_key() -> Secret<Str>
+extern tool snapshot(db: Str) -> Result<Str, Str>
+extern tool migrate_shard(key: Secret<Str>, shard: Str) -> Result<Str, Str>
+
+pub task snapshot_once(db: Str) -> Result<Str, Str>
+    requires tool.snapshot
+{
+    checkpoint "snapshot" { snapshot(db) }
+}
+
+pub task run_shard(key: Secret<Str>, shard: Str) -> Result<Str, Str>
+    requires tool.migrate_shard
+{
+    checkpoint "shard" { migrate_shard(key, shard) }
+}

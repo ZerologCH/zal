@@ -1,0 +1,68 @@
+{
+  "id": "02_retry",
+  "title": "Deploy with retry, backoff and timeout",
+  "category": "concurrency",
+  "difficulty": "medium",
+  "prompt": "Write `release(repo)`: build the repo once, then deploy the artifact with up to 3 attempts (backoff 50ms), the whole deploy phase limited to 5s. Return the deploy result; if the deploy phase times out return Err(\"deploy timed out\"). At most 10 tool calls.",
+  "interface": "extern tool build(repo: Str) -> Result<Str, Str>\nextern tool deploy(artifact: Str) -> Result<Str, Str>\nworkflow release(repo: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "deploy succeeds on 3rd attempt",
+      "entry": "release",
+      "args": [
+        "app"
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "echo": true
+          },
+          "deploy": {
+            "echo": true,
+            "fail_first": 2
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.deploy"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "app"
+        }
+      }
+    },
+    {
+      "name": "deploy keeps failing",
+      "entry": "release",
+      "args": [
+        "app"
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "echo": true
+          },
+          "deploy": {
+            "echo": true,
+            "fail_first": 5
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.deploy"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "mock failure"
+        }
+      }
+    }
+  ]
+}

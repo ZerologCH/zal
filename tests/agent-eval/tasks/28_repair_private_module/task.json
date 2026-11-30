@@ -1,0 +1,39 @@
+{
+  "id": "28_repair_private_module",
+  "title": "Repair: private member of another module",
+  "category": "diagnostics",
+  "difficulty": "medium",
+  "prompt": "The ZAL program below does not compile; `zal check --json` output follows. Fix it with the smallest change that keeps the intended behaviour, and return every file.",
+  "interface": "keep the interface of broken/main.zal and broken/lib/names.zal",
+  "cases": [
+    {
+      "name": "normalized name",
+      "entry": "create",
+      "args": [
+        "data"
+      ],
+      "mock": {
+        "tools": {
+          "create_bucket": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.create_bucket"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "zl-data"
+        }
+      }
+    }
+  ],
+  "broken": {
+    "code": "module-private",
+    "message": "`clean` is private to module `names`",
+    "hint": "mark it public in \"lib/names.zal\""
+  }
+}

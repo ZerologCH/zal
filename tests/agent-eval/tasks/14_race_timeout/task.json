@@ -1,0 +1,97 @@
+{
+  "id": "14_race_timeout",
+  "title": "Deadline with cache fallback",
+  "category": "concurrency",
+  "difficulty": "medium",
+  "prompt": "Write `answer(q)`: ask the live service with a 300ms deadline. On success return \"live: <answer>\"; on timeout or error ask the cache and return \"cached: <answer>\" (a cache error propagates).",
+  "interface": "extern tool live(q: Str) -> Result<Str, Str> readonly\nextern tool cache(q: Str) -> Result<Str, Str> readonly\nworkflow answer(q: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "live in time",
+      "entry": "answer",
+      "args": [
+        "q"
+      ],
+      "mock": {
+        "tools": {
+          "live": {
+            "echo": true,
+            "latency_ms": 5
+          },
+          "cache": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.live",
+          "tool.cache"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "live: q"
+        }
+      }
+    },
+    {
+      "name": "live too slow",
+      "entry": "answer",
+      "args": [
+        "q"
+      ],
+      "mock": {
+        "tools": {
+          "live": {
+            "echo": true,
+            "latency_ms": 3000
+          },
+          "cache": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.live",
+          "tool.cache"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "cached: q"
+        }
+      }
+    },
+    {
+      "name": "live fails",
+      "entry": "answer",
+      "args": [
+        "q"
+      ],
+      "mock": {
+        "tools": {
+          "live": {
+            "echo": true,
+            "fail_first": 1
+          },
+          "cache": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.live",
+          "tool.cache"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "cached: q"
+        }
+      }
+    }
+  ]
+}

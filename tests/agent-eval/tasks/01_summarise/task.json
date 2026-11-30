@@ -1,0 +1,71 @@
+{
+  "id": "01_summarise",
+  "title": "Research step with readonly reads",
+  "category": "concurrency",
+  "difficulty": "easy",
+  "prompt": "Write a research workflow: read the notes a.md, b.md and c.md, grep for \"TODO\", join the four texts with newlines (a, b, c, todos) and summarise the result. Any tool error ends the workflow with that error. Declare the read tools readonly so ZAL may run them concurrently. Budget: 2 minutes, at most 10 tool calls.",
+  "interface": "extern tool read_file(path: Str) -> Result<Str, Str> readonly\nextern tool grep(pattern: Str) -> Result<Str, Str> readonly\nextern tool summarise(text: Str) -> Result<Str, Str>\nworkflow research() -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "all tools ok",
+      "entry": "research",
+      "args": [],
+      "mock": {
+        "tools": {
+          "read_file": {
+            "echo": true
+          },
+          "grep": {
+            "echo": true
+          },
+          "summarise": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.read_file",
+          "tool.grep",
+          "tool.summarise"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "a.md\nb.md\nc.md\nTODO"
+        }
+      }
+    },
+    {
+      "name": "grep fails",
+      "entry": "research",
+      "args": [],
+      "mock": {
+        "tools": {
+          "read_file": {
+            "echo": true
+          },
+          "grep": {
+            "echo": true,
+            "fail_first": 1
+          },
+          "summarise": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.read_file",
+          "tool.grep",
+          "tool.summarise"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "mock failure"
+        }
+      }
+    }
+  ]
+}

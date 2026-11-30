@@ -1,0 +1,98 @@
+{
+  "id": "15_retry_classify",
+  "title": "Retry only transient errors",
+  "category": "concurrency",
+  "difficulty": "medium",
+  "prompt": "Write `rollout(host)`: push the config up to 4 times. On success return \"<attempt>: <output>\". On an error ask `retryable(error)`: if false return Err(\"permanent: <error>\") immediately, else wait 10ms and retry. After 4 failed attempts return Err(\"gave up after 4 attempts\").",
+  "interface": "extern tool push_config(host: Str) -> Result<Str, Str>\nextern tool retryable(error: Str) -> Bool readonly\nworkflow rollout(host: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "transient then ok",
+      "entry": "rollout",
+      "args": [
+        "web1"
+      ],
+      "mock": {
+        "tools": {
+          "push_config": {
+            "echo": true,
+            "fail_first": 2
+          },
+          "retryable": {
+            "result": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.push_config",
+          "tool.retryable"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "3: web1"
+        }
+      }
+    },
+    {
+      "name": "permanent",
+      "entry": "rollout",
+      "args": [
+        "web1"
+      ],
+      "mock": {
+        "tools": {
+          "push_config": {
+            "result": {
+              "err": "forbidden"
+            }
+          },
+          "retryable": {
+            "result": false
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.push_config",
+          "tool.retryable"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "permanent: forbidden"
+        }
+      }
+    },
+    {
+      "name": "exhausted",
+      "entry": "rollout",
+      "args": [
+        "web1"
+      ],
+      "mock": {
+        "tools": {
+          "push_config": {
+            "echo": true,
+            "fail_first": 9
+          },
+          "retryable": {
+            "result": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.push_config",
+          "tool.retryable"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "gave up after 4 attempts"
+        }
+      }
+    }
+  ]
+}

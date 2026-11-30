@@ -1,0 +1,23 @@
+module eval.json_extract
+
+// Turn a JSON issue payload from the tracker into a typed record.
+type Issue = { id: Str, title: Str, state: Str }
+
+extern tool fetch_issue(id: Str) -> Result<Str, Str> readonly
+
+fn field(raw: Str, key: Str, id: Str) -> Result<Str, Str> {
+    match json_get_str(raw, key) {
+        Some(v) => Ok(v)
+        None => Err("issue " + id + ": missing `" + key + "`")
+    }
+}
+
+workflow issue(id: Str) -> Result<Issue, Str>
+    requires tool.fetch_issue
+{
+    let raw = fetch_issue(id)?
+    let title = field(raw, "title", id)?
+    let state = field(raw, "state", id)?
+    ensure state == "open" || state == "closed", "issue " + id + ": unknown state `" + state + "`"
+    Ok(Issue { id: id, title: title, state: state })
+}

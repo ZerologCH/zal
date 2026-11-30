@@ -1,0 +1,46 @@
+module eval.triage
+
+// Classify incoming issues and count them per priority.
+enum Priority { Low, Normal, Urgent }
+
+type Summary = { urgent: Int, normal: Int, low: Int, first_urgent: Option<Str> }
+
+extern tool classify(title: Str) -> Result<Str, Str> readonly
+
+fn priority_of(label: Str) -> Result<Priority, Str> {
+    match label {
+        "p0" => Ok(Priority.Urgent)
+        "p1" => Ok(Priority.Normal)
+        "p2" => Ok(Priority.Low)
+        other => Err("unknown label `" + other + "`")
+    }
+}
+
+workflow triage(titles: List<Str>) -> Result<Summary, Str>
+    requires tool.classify
+    budget { timeout: 1min, max_tool_calls: 50 }
+{
+    let mut s = Summary { urgent: 0, normal: 0, low: 0, first_urgent: None }
+    for t in titles {
+        let p = priority_of(classify(t)?)?
+        s = match p {
+            Priority.Urgent => {
+                let first = match s.first_urgent { Some(f) => Some(f), None => Some(t) }
+                Summary { urgent: s.urgent + 1, normal: s.normal, low: s.low, first_urgent: first }
+            }
+            Priority.Normal => Summary {
+                urgent: s.urgent,
+                normal: s.normal + 1,
+                low: s.low,
+                first_urgent: s.first_urgent,
+            }
+            Priority.Low => Summary {
+                urgent: s.urgent,
+                normal: s.normal,
+                low: s.low + 1,
+                first_urgent: s.first_urgent,
+            }
+        }
+    }
+    Ok(s)
+}

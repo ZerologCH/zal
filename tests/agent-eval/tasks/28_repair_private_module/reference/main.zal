@@ -1,0 +1,12 @@
+module eval.repair_private
+
+import "lib/names.zal" as names
+
+workflow create(raw: Str) -> Result<Str, Str>
+    requires tool.create_bucket
+    budget { timeout: 1min, max_tool_calls: 2 }
+{
+    let n = names.normalize(raw)
+    ensure len(n) > 2, "name too short: " + n
+    names.create_bucket(n)
+}

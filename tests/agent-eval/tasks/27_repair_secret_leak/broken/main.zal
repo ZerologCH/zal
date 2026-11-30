@@ -1,0 +1,14 @@
+module eval.repair_secret_leak
+
+extern secret registry_token() -> Secret<Str>
+extern tool push_image(token: Secret<Str>, image: Str) -> Result<Str, Str>
+
+workflow publish(image: Str) -> Result<Str, Str>
+    requires secret.registry_token, tool.push_image
+    budget { timeout: 5min, max_tool_calls: 3 }
+{
+    let token = registry_token()
+    print("pushing " + image + " with token " + str(token))
+    let digest = push_image(token, image)?
+    Ok(image + "@" + digest)
+}

@@ -1,0 +1,24 @@
+module eval.durable_release
+
+// Durable release: each step is journaled, a crash resumes after the last
+// finished step without building or deploying twice.
+extern tool build(repo: Str) -> Result<Str, Str>
+extern tool test(artifact: Str) -> Result<Int, Str>
+extern tool deploy(artifact: Str, region: Str) -> Result<Str, Str>
+
+workflow release(repo: Str, regions: List<Str>) -> Result<List<Str>, Str>
+    requires tool.build, tool.test, tool.deploy
+    budget { timeout: 10min, max_tool_calls: 20 }
+{
+    let artifact = checkpoint "build" { build(repo) }?
+    let passed = checkpoint "test" { test(artifact) }?
+    ensure passed > 0, "no tests ran"
+    let mut urls: List<Str> = []
+    for r in regions {
+        let url = checkpoint "deploy" {
+            retry(2) { deploy(artifact, r) }
+        }?
+        urls = push(urls, url)
+    }
+    Ok(urls)
+}

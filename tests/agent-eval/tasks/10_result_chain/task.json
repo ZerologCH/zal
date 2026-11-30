@@ -1,0 +1,195 @@
+{
+  "id": "10_result_chain",
+  "title": "Result chaining with ? and fallbacks",
+  "category": "types-results",
+  "difficulty": "easy",
+  "prompt": "Write `quote(user, amount)`: amount must be positive (Err(\"amount must be positive\")); look up the account, then its balance; if the balance is below the amount return Err(\"insufficient funds: <balance>\"). A failing discount lookup means 0%. Return amount minus amount * percent / 100 (integer arithmetic). Other tool errors propagate.",
+  "interface": "extern tool get_account(user: Str) -> Result<Str, Str> readonly\nextern tool get_balance(account: Str) -> Result<Int, Str> readonly\nextern tool get_discount(account: Str) -> Result<Int, Str> readonly\nworkflow quote(user: Str, amount: Int) -> Result<Int, Str>",
+  "cases": [
+    {
+      "name": "with discount",
+      "entry": "quote",
+      "args": [
+        "u1",
+        200
+      ],
+      "mock": {
+        "tools": {
+          "get_account": {
+            "echo": true
+          },
+          "get_balance": {
+            "result": {
+              "ok": 500
+            }
+          },
+          "get_discount": {
+            "result": {
+              "ok": 10
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.get_account",
+          "tool.get_balance",
+          "tool.get_discount"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 180
+        }
+      }
+    },
+    {
+      "name": "insufficient",
+      "entry": "quote",
+      "args": [
+        "u1",
+        900
+      ],
+      "mock": {
+        "tools": {
+          "get_account": {
+            "echo": true
+          },
+          "get_balance": {
+            "result": {
+              "ok": 500
+            }
+          },
+          "get_discount": {
+            "result": {
+              "ok": 10
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.get_account",
+          "tool.get_balance",
+          "tool.get_discount"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "insufficient funds: 500"
+        }
+      }
+    },
+    {
+      "name": "no discount",
+      "entry": "quote",
+      "args": [
+        "u1",
+        200
+      ],
+      "mock": {
+        "tools": {
+          "get_account": {
+            "echo": true
+          },
+          "get_balance": {
+            "result": {
+              "ok": 500
+            }
+          },
+          "get_discount": {
+            "result": {
+              "err": "none"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.get_account",
+          "tool.get_balance",
+          "tool.get_discount"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 200
+        }
+      }
+    },
+    {
+      "name": "bad amount",
+      "entry": "quote",
+      "args": [
+        "u1",
+        0
+      ],
+      "mock": {
+        "tools": {
+          "get_account": {
+            "echo": true
+          },
+          "get_balance": {
+            "result": {
+              "ok": 500
+            }
+          },
+          "get_discount": {
+            "result": {
+              "ok": 10
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.get_account",
+          "tool.get_balance",
+          "tool.get_discount"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "amount must be positive"
+        }
+      }
+    },
+    {
+      "name": "account lookup fails",
+      "entry": "quote",
+      "args": [
+        "u1",
+        10
+      ],
+      "mock": {
+        "tools": {
+          "get_account": {
+            "fail_first": 1
+          },
+          "get_balance": {
+            "result": {
+              "ok": 500
+            }
+          },
+          "get_discount": {
+            "result": {
+              "ok": 10
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.get_account",
+          "tool.get_balance",
+          "tool.get_discount"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "mock failure"
+        }
+      }
+    }
+  ]
+}

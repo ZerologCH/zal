@@ -1,0 +1,55 @@
+{
+  "id": "08_resume",
+  "title": "Resumable batch with a Map of finished items",
+  "category": "durable",
+  "difficulty": "medium",
+  "prompt": "Write task `run_batch(items, done)`: items already in `done` keep their result and are not sent to the tool again; every other item is processed and added. The first tool error returns Err(\"item <x> failed: <error>\"). Workflow `resume()` calls it with items [a, b, c] and done = {b: old} and returns the number of results.",
+  "interface": "extern tool process(item: Str) -> Result<Str, Str>\ntask run_batch(items: List<Str>, done: Map<Str>) -> Result<Map<Str>, Str>\nworkflow resume() -> Result<Int, Str>",
+  "cases": [
+    {
+      "name": "skips finished",
+      "entry": "resume",
+      "args": [],
+      "mock": {
+        "tools": {
+          "process": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.process"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 3
+        }
+      }
+    },
+    {
+      "name": "first item fails",
+      "entry": "resume",
+      "args": [],
+      "mock": {
+        "tools": {
+          "process": {
+            "echo": true,
+            "fail_first": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.process"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "item a failed: mock failure"
+        }
+      }
+    }
+  ]
+}

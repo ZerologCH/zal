@@ -1,0 +1,20 @@
+module eval.durable_approval
+
+// Change management: open a ticket, wait for approval, apply. The ticket is
+// opened once even if the run crashes and resumes later.
+extern tool open_ticket(change: Str) -> Result<Str, Str>
+extern tool approved(ticket: Str) -> Result<Bool, Str>
+extern tool apply(ticket: Str) -> Result<Str, Str>
+
+workflow change(id: Str) -> Result<Str, Str>
+    requires tool.open_ticket, tool.approved, tool.apply
+    budget { timeout: 30min, max_tool_calls: 20 }
+{
+    let ticket = checkpoint "ticket" { open_ticket(id) }?
+    // The approval poll retries while the service answers Err; its outcome is journaled.
+    let ok = checkpoint "approval" {
+        retry(5, backoff: 10ms) { approved(ticket) }
+    }?
+    ensure ok, "change " + id + " was rejected"
+    checkpoint "apply" { apply(ticket) }
+}

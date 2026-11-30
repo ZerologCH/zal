@@ -1,0 +1,71 @@
+{
+  "id": "06_race",
+  "title": "Race two providers with fallback",
+  "category": "concurrency",
+  "difficulty": "easy",
+  "prompt": "Write `search(q)`: race the two readonly search providers; if the first answer is an Err, ask provider B alone. Budget: 30s, 2 in parallel, 4 tool calls.",
+  "interface": "extern tool search_a(q: Str) -> Result<Str, Str> readonly\nextern tool search_b(q: Str) -> Result<Str, Str> readonly\nworkflow search(q: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "faster provider wins",
+      "entry": "search",
+      "args": [
+        "q"
+      ],
+      "mock": {
+        "tools": {
+          "search_a": {
+            "echo": true,
+            "latency_ms": 50
+          },
+          "search_b": {
+            "echo": true,
+            "latency_ms": 5
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.search_a",
+          "tool.search_b"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "q"
+        }
+      }
+    },
+    {
+      "name": "first answer is an error",
+      "entry": "search",
+      "args": [
+        "q"
+      ],
+      "mock": {
+        "tools": {
+          "search_a": {
+            "echo": true,
+            "latency_ms": 50
+          },
+          "search_b": {
+            "echo": true,
+            "latency_ms": 5,
+            "fail_first": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.search_a",
+          "tool.search_b"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "q"
+        }
+      }
+    }
+  ]
+}

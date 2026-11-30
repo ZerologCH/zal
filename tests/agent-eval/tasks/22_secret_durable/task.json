@@ -1,0 +1,121 @@
+{
+  "id": "22_secret_durable",
+  "title": "Durable sync with a secret",
+  "category": "secrets",
+  "difficulty": "hard",
+  "prompt": "Write a durable `sync(tables)`: get the DB password from the broker once, then per table export the rows with the password (checkpoint \"export\") and upload them (checkpoint \"upload\"); return the upload results. The password must never be journaled or printed; on resume it is fetched again.",
+  "interface": "extern secret db_password() -> Secret<Str>\nextern tool export_rows(password: Secret<Str>, table: Str) -> Result<Int, Str>\nextern tool upload(table: Str, rows: Int) -> Result<Str, Str>\nworkflow sync(tables: List<Str>) -> Result<List<Str>, Str>",
+  "cases": [
+    {
+      "name": "two tables",
+      "entry": "sync",
+      "args": [
+        [
+          "users",
+          "orders"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "db_password": {
+            "result": "pw-SECRET-77-not-real"
+          },
+          "export_rows": {
+            "result": {
+              "ok": 120
+            }
+          },
+          "upload": {
+            "suffix": "/up"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "secret.db_password",
+          "tool.export_rows",
+          "tool.upload"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": [
+            "users/up",
+            "orders/up"
+          ]
+        }
+      },
+      "forbid": [
+        "pw-SECRET-77-not-real"
+      ]
+    },
+    {
+      "name": "crash at second upload, resume",
+      "entry": "sync",
+      "args": [
+        [
+          "users",
+          "orders"
+        ]
+      ],
+      "policy": {
+        "grant": [
+          "secret.db_password",
+          "tool.export_rows",
+          "tool.upload"
+        ]
+      },
+      "forbid": [
+        "pw-SECRET-77-not-real"
+      ],
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "db_password": {
+                "result": "pw-SECRET-77-not-real"
+              },
+              "export_rows": {
+                "result": {
+                  "ok": 120
+                }
+              },
+              "upload": {
+                "suffix": "/first",
+                "crash_at": 2
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `upload`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "db_password": {
+                "result": "pw-SECRET-77-not-real"
+              },
+              "export_rows": {
+                "result": {
+                  "ok": 120
+                }
+              },
+              "upload": {
+                "suffix": "/resumed"
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": [
+                "users/first",
+                "orders/resumed"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

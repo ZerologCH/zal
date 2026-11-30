@@ -1,0 +1,12 @@
+module lib.names
+
+pub extern tool create_bucket(name: Str) -> Result<Str, Str>
+
+// Normalized bucket name: the public entry point of this module.
+pub fn normalize(raw: Str) -> Str {
+    "zl-" + clean(raw)
+}
+
+fn clean(raw: Str) -> Str {
+    raw
+}

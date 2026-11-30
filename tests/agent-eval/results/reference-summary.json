@@ -1,0 +1,39 @@
+{
+  "schema": "zal-agent-eval/v2",
+  "kind": "reference-summary",
+  "zal": "zal 0.2.0-dev (IR v1..v2)",
+  "backends": [
+    "vm",
+    "cranelift"
+  ],
+  "tasks": 28,
+  "passed": 28,
+  "case_runs": 144,
+  "case_runs_passed": 144,
+  "by_category": {
+    "concurrency": {
+      "passed": 8,
+      "tasks": 8
+    },
+    "diagnostics": {
+      "passed": 4,
+      "tasks": 4
+    },
+    "durable": {
+      "passed": 5,
+      "tasks": 5
+    },
+    "modules": {
+      "passed": 2,
+      "tasks": 2
+    },
+    "secrets": {
+      "passed": 3,
+      "tasks": 3
+    },
+    "types-results": {
+      "passed": 6,
+      "tasks": 6
+    }
+  }
+}

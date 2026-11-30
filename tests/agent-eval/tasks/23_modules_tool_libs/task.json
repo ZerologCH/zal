@@ -1,0 +1,74 @@
+{
+  "id": "23_modules_tool_libs",
+  "title": "Orchestrator over two tool libraries",
+  "category": "modules",
+  "difficulty": "medium",
+  "prompt": "Write three modules. `lib/tracker.zal` (module lib.tracker): `pub type Config = { project: Str, label: Str }`, `pub extern tool create_issue(project: Str, title: Str) -> Result<Str, Str>`, a private `fn format`, and `pub task open(c, service, error)` that creates an issue titled \"[<label>] <service>: <error>\". `lib/chat.zal` (module lib.chat): `pub type Config = { channel: Str }`, `pub extern tool post_message(channel: Str, text: Str) -> Result<Str, Str>`, its own private `format` and `pub task notify(c, text)`. `main.zal` imports both with `import \"lib/...zal\" as tracker` / `as chat` and defines `report_failure(service, error)`: open an issue in project \"ops\" with label \"incident\", post \"<service> failed, see <issue>\" to \"#ops\", and return \"<issue> / <message id>\".",
+  "interface": "main.zal: workflow report_failure(service: Str, error: Str) -> Result<Str, Str>\nlib/tracker.zal and lib/chat.zal as described",
+  "cases": [
+    {
+      "name": "issue and message",
+      "entry": "report_failure",
+      "args": [
+        "api",
+        "timeout"
+      ],
+      "mock": {
+        "tools": {
+          "create_issue": {
+            "result": {
+              "ok": "OPS-12"
+            }
+          },
+          "post_message": {
+            "result": {
+              "ok": "msg-3"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.create_issue",
+          "tool.post_message"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "OPS-12 / msg-3"
+        }
+      }
+    },
+    {
+      "name": "tracker down",
+      "entry": "report_failure",
+      "args": [
+        "api",
+        "timeout"
+      ],
+      "mock": {
+        "tools": {
+          "create_issue": {
+            "fail_first": 1
+          },
+          "post_message": {
+            "result": {
+              "ok": "msg-3"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.create_issue",
+          "tool.post_message"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "mock failure"
+        }
+      }
+    }
+  ]
+}

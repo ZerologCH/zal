@@ -1,0 +1,128 @@
+{
+  "id": "13_fanout_budget",
+  "title": "Fan-out inside a tool-call budget",
+  "category": "concurrency",
+  "difficulty": "hard",
+  "prompt": "Write `crawl(urls)`: fetch all URLs concurrently (spawn + join), at most 3 in parallel, budget 1 minute and 8 tool calls. Failed fetches are skipped; return the total number of characters fetched. Exceeding the budget must stop the run (the VM enforces it).",
+  "interface": "extern tool fetch(url: Str) -> Result<Str, Str> readonly\nworkflow crawl(urls: List<Str>) -> Result<Int, Str>",
+  "cases": [
+    {
+      "name": "three pages",
+      "entry": "crawl",
+      "args": [
+        [
+          "a",
+          "bb",
+          "ccc"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "fetch": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 6
+        }
+      }
+    },
+    {
+      "name": "one failure skipped",
+      "entry": "crawl",
+      "args": [
+        [
+          "a",
+          "bb",
+          "ccc"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "fetch": {
+            "echo": true,
+            "fail_first": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": 5
+        }
+      }
+    },
+    {
+      "name": "budget exceeded",
+      "entry": "crawl",
+      "args": [
+        [
+          "u1",
+          "u2",
+          "u3",
+          "u4",
+          "u5",
+          "u6",
+          "u7",
+          "u8",
+          "u9"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "fetch": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch"
+        ]
+      },
+      "expect": {
+        "error": "more than 8 tool calls"
+      }
+    },
+    {
+      "name": "host cap tighter than budget",
+      "entry": "crawl",
+      "args": [
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "fetch": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch"
+        ],
+        "caps": {
+          "max_tool_calls": 2
+        }
+      },
+      "expect": {
+        "error": "more than 2 tool calls"
+      }
+    }
+  ]
+}

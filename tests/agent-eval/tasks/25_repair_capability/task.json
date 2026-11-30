@@ -1,0 +1,45 @@
+{
+  "id": "25_repair_capability",
+  "title": "Repair: missing capability",
+  "category": "diagnostics",
+  "difficulty": "easy",
+  "prompt": "The ZAL program below does not compile; `zal check --json` output follows. Fix it with the smallest change that keeps the intended behaviour, and return every file.",
+  "interface": "keep the interface of broken/main.zal",
+  "cases": [
+    {
+      "name": "backup and notify",
+      "entry": "nightly",
+      "args": [
+        "db1"
+      ],
+      "mock": {
+        "tools": {
+          "run_backup": {
+            "suffix": ".tar"
+          },
+          "notify": {
+            "result": {
+              "ok": "m1"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.run_backup",
+          "tool.notify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "db1.tar"
+        }
+      }
+    }
+  ],
+  "broken": {
+    "code": "effect",
+    "message": "needs capability `tool.notify`",
+    "hint": "add `requires tool.notify` to `nightly`"
+  }
+}

@@ -1,0 +1,139 @@
+{
+  "id": "18_durable_approval",
+  "title": "Durable approval workflow",
+  "category": "durable",
+  "difficulty": "medium",
+  "prompt": "Write a durable `change(id)`: open a ticket (checkpoint \"ticket\"), poll `approved(ticket)` with up to 5 attempts and 10ms backoff while it answers Err (checkpoint \"approval\"), return Err(\"change <id> was rejected\") if not approved, then apply the ticket (checkpoint \"apply\") and return its result. A resume must not open a second ticket.",
+  "interface": "extern tool open_ticket(change: Str) -> Result<Str, Str>\nextern tool approved(ticket: Str) -> Result<Bool, Str>\nextern tool apply(ticket: Str) -> Result<Str, Str>\nworkflow change(id: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "approved after polling",
+      "entry": "change",
+      "args": [
+        "chg7"
+      ],
+      "mock": {
+        "tools": {
+          "open_ticket": {
+            "suffix": "-T1"
+          },
+          "approved": {
+            "result": {
+              "ok": true
+            },
+            "fail_first": 2
+          },
+          "apply": {
+            "suffix": " applied"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.open_ticket",
+          "tool.approved",
+          "tool.apply"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "chg7-T1 applied"
+        }
+      }
+    },
+    {
+      "name": "rejected",
+      "entry": "change",
+      "args": [
+        "chg7"
+      ],
+      "mock": {
+        "tools": {
+          "open_ticket": {
+            "suffix": "-T1"
+          },
+          "approved": {
+            "result": {
+              "ok": false
+            }
+          },
+          "apply": {
+            "suffix": " applied"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.open_ticket",
+          "tool.approved",
+          "tool.apply"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "change chg7 was rejected"
+        }
+      }
+    },
+    {
+      "name": "crash in apply, resume",
+      "entry": "change",
+      "args": [
+        "chg7"
+      ],
+      "policy": {
+        "grant": [
+          "tool.open_ticket",
+          "tool.approved",
+          "tool.apply"
+        ]
+      },
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "open_ticket": {
+                "suffix": "-T1"
+              },
+              "approved": {
+                "result": {
+                  "ok": true
+                },
+                "fail_first": 2
+              },
+              "apply": {
+                "suffix": " applied",
+                "crash_first": 1
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `apply`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "open_ticket": {
+                "suffix": "-T2"
+              },
+              "approved": {
+                "result": {
+                  "ok": true
+                }
+              },
+              "apply": {
+                "suffix": " applied"
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": "chg7-T1 applied"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+module eval.retry_classify
+
+// Retry only transient failures; give up after four attempts.
+extern tool push_config(host: Str) -> Result<Str, Str>
+extern tool retryable(error: Str) -> Bool readonly
+
+workflow rollout(host: Str) -> Result<Str, Str>
+    requires tool.push_config, tool.retryable
+    budget { timeout: 1min, max_tool_calls: 10 }
+{
+    let mut attempt = 0
+    while attempt < 4 {
+        attempt = attempt + 1
+        match push_config(host) {
+            Ok(out) => { return Ok(str(attempt) + ": " + out) }
+            Err(e) => {
+                if !retryable(e) { return Err("permanent: " + e) }
+                sleep(10ms)
+            }
+        }
+    }
+    Err("gave up after " + str(attempt) + " attempts")
+}

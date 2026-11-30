@@ -1,0 +1,17 @@
+module eval.secret_api
+
+// Post a status update with an API token from the broker. The token is only
+// handed to the tool parameter declared `Secret<Str>`; logs never see it.
+extern secret api_token() -> Secret<Str>
+extern tool post(token: Secret<Str>, body: Str) -> Result<Str, Str>
+
+workflow announce(text: Str) -> Result<Str, Str>
+    requires secret.api_token, tool.post
+    budget { timeout: 1min, max_tool_calls: 3 }
+{
+    ensure len(text) > 0, "empty status"
+    let token = api_token()
+    print("posting status (" + str(len(text)) + " chars)")
+    let id = post(token, "{\"status\": " + json_str(text) + "}")?
+    Ok("posted " + id)
+}

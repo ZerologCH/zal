@@ -1,0 +1,102 @@
+{
+  "id": "09_triage",
+  "title": "Issue triage with enums and records",
+  "category": "types-results",
+  "difficulty": "medium",
+  "prompt": "Write `triage(titles)`: classify every title (the tool returns a label), map labels \"p0\"/\"p1\"/\"p2\" to `enum Priority { Low, Normal, Urgent }` (p0 Urgent, p1 Normal, p2 Low) in a pure fn; any other label is Err(\"unknown label `<label>`\"). Return a `Summary` with the counts and the first urgent title (None if there is none).",
+  "interface": "type Summary = { urgent: Int, normal: Int, low: Int, first_urgent: Option<Str> }\nextern tool classify(title: Str) -> Result<Str, Str> readonly\nworkflow triage(titles: List<Str>) -> Result<Summary, Str>",
+  "cases": [
+    {
+      "name": "mixed",
+      "entry": "triage",
+      "args": [
+        [
+          "p1",
+          "p0",
+          "p2",
+          "p0"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "classify": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.classify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": {
+            "urgent": 2,
+            "normal": 1,
+            "low": 1,
+            "first_urgent": "p0"
+          }
+        }
+      }
+    },
+    {
+      "name": "no urgent",
+      "entry": "triage",
+      "args": [
+        [
+          "p2"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "classify": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.classify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": {
+            "urgent": 0,
+            "normal": 0,
+            "low": 1,
+            "first_urgent": null
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown label",
+      "entry": "triage",
+      "args": [
+        [
+          "p1",
+          "zz"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "classify": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.classify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "unknown label `zz`"
+        }
+      }
+    }
+  ]
+}

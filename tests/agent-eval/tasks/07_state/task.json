@@ -1,0 +1,54 @@
+{
+  "id": "07_state",
+  "title": "Enum state machine",
+  "category": "types-results",
+  "difficulty": "easy",
+  "prompt": "Model a job: `enum State { Queued, Running(Int), Done(Str), Failed(Str) }`. `step(s, ok, out)`: Queued -> Running(1); Running(n) -> Done(out) if ok, else Running(n+1) while n < 3, else Failed(\"gave up\"); Done/Failed stay. `describe(s)` renders \"queued\", \"running <n>\", \"done: <v>\", \"failed: <w>\". `task demo()` returns describe(step(Running(1), true, \"x\")). Add a `test` block.",
+  "interface": "enum State { Queued, Running(Int), Done(Str), Failed(Str) }\nfn step(s: State, ok: Bool, out: Str) -> State\nfn describe(s: State) -> Str\ntask demo() -> Str",
+  "cases": [
+    {
+      "name": "demo",
+      "entry": "demo",
+      "args": [],
+      "expect": {
+        "result": "done: x"
+      }
+    },
+    {
+      "name": "third failure gives up",
+      "entry": "step",
+      "args": [
+        {
+          "variant": "Running",
+          "value": 3
+        },
+        false,
+        ""
+      ],
+      "expect": {
+        "result": {
+          "variant": "Failed",
+          "value": "gave up"
+        }
+      }
+    },
+    {
+      "name": "retry",
+      "entry": "step",
+      "args": [
+        {
+          "variant": "Running",
+          "value": 1
+        },
+        false,
+        ""
+      ],
+      "expect": {
+        "result": {
+          "variant": "Running",
+          "value": 2
+        }
+      }
+    }
+  ]
+}

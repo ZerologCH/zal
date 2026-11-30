@@ -1,0 +1,114 @@
+{
+  "id": "11_validate_plan",
+  "title": "Plan validation in a pure fn",
+  "category": "types-results",
+  "difficulty": "medium",
+  "prompt": "Write the pure `fn validate(steps)`. Rules, checked per step in order: an empty plan is Err(\"empty plan\"); names are unique (Err(\"duplicate step `<name>`\")); minutes > 0 (Err(\"step `<name>` needs a positive duration\")); `after` is \"\" or the name of an earlier step (Err(\"step `<name>` runs after unknown step `<after>`\")). Return the total minutes.",
+  "interface": "type Step = { name: Str, minutes: Int, after: Str }\nfn validate(steps: List<Step>) -> Result<Int, Str>",
+  "cases": [
+    {
+      "name": "valid",
+      "entry": "validate",
+      "args": [
+        [
+          {
+            "name": "build",
+            "minutes": 5,
+            "after": ""
+          },
+          {
+            "name": "test",
+            "minutes": 3,
+            "after": "build"
+          },
+          {
+            "name": "ship",
+            "minutes": 1,
+            "after": "test"
+          }
+        ]
+      ],
+      "expect": {
+        "result": {
+          "ok": 9
+        }
+      }
+    },
+    {
+      "name": "duplicate",
+      "entry": "validate",
+      "args": [
+        [
+          {
+            "name": "build",
+            "minutes": 5,
+            "after": ""
+          },
+          {
+            "name": "build",
+            "minutes": 2,
+            "after": ""
+          }
+        ]
+      ],
+      "expect": {
+        "result": {
+          "err": "duplicate step `build`"
+        }
+      }
+    },
+    {
+      "name": "unknown dependency",
+      "entry": "validate",
+      "args": [
+        [
+          {
+            "name": "build",
+            "minutes": 5,
+            "after": ""
+          },
+          {
+            "name": "test",
+            "minutes": 3,
+            "after": "lint"
+          }
+        ]
+      ],
+      "expect": {
+        "result": {
+          "err": "step `test` runs after unknown step `lint`"
+        }
+      }
+    },
+    {
+      "name": "zero minutes",
+      "entry": "validate",
+      "args": [
+        [
+          {
+            "name": "build",
+            "minutes": 0,
+            "after": ""
+          }
+        ]
+      ],
+      "expect": {
+        "result": {
+          "err": "step `build` needs a positive duration"
+        }
+      }
+    },
+    {
+      "name": "empty",
+      "entry": "validate",
+      "args": [
+        []
+      ],
+      "expect": {
+        "result": {
+          "err": "empty plan"
+        }
+      }
+    }
+  ]
+}

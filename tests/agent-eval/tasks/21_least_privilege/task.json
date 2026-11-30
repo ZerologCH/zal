@@ -1,0 +1,97 @@
+{
+  "id": "21_least_privilege",
+  "title": "Least-privilege autoscaler",
+  "category": "secrets",
+  "difficulty": "medium",
+  "prompt": "Write `autoscale(service)` from two tasks with the narrowest `requires`: `observe` (only tool.read_load) and `scale_up` (only deploy.scale, scales to 3 replicas). Above load 80 scale up and return its result, else return \"no change at load <load>\". The host policy may withhold deploy.scale: then scaling must fail.",
+  "interface": "extern tool read_load(service: Str) -> Result<Int, Str> readonly\nextern deploy scale(service: Str, replicas: Int) -> Result<Str, Str>\nworkflow autoscale(service: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "scale with grant",
+      "entry": "autoscale",
+      "args": [
+        "web"
+      ],
+      "mock": {
+        "tools": {
+          "read_load": {
+            "result": {
+              "ok": 90
+            }
+          },
+          "scale": {
+            "suffix": " scaled to 3"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.read_load",
+          "deploy.scale"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "web scaled to 3"
+        }
+      }
+    },
+    {
+      "name": "low load, read-only policy",
+      "entry": "autoscale",
+      "args": [
+        "web"
+      ],
+      "mock": {
+        "tools": {
+          "read_load": {
+            "result": {
+              "ok": 50
+            }
+          },
+          "scale": {
+            "suffix": " scaled to 3"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.read_load",
+          "deploy.scale"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "no change at load 50"
+        }
+      }
+    },
+    {
+      "name": "scale denied by policy",
+      "entry": "autoscale",
+      "args": [
+        "web"
+      ],
+      "mock": {
+        "tools": {
+          "read_load": {
+            "result": {
+              "ok": 90
+            }
+          },
+          "scale": {
+            "suffix": " scaled to 3"
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.read_load"
+        ]
+      },
+      "expect": {
+        "error": "deploy.scale"
+      }
+    }
+  ]
+}

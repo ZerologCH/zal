@@ -1,0 +1,62 @@
+{
+  "id": "05_map",
+  "title": "Label counting with Map and a pure fn",
+  "category": "types-results",
+  "difficulty": "medium",
+  "prompt": "Write `report(texts)`: classify every text, count the labels in a `Map<Int>` (task `count_labels`), and return \"top: <label>\" for the most frequent label (ties: the label seen first) using a pure fn. An empty input returns Err(\"no texts\").",
+  "interface": "extern tool classify(text: Str) -> Result<Str, Str>\nworkflow report(texts: List<Str>) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "majority",
+      "entry": "report",
+      "args": [
+        [
+          "bug",
+          "feature",
+          "bug"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "classify": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.classify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "top: bug"
+        }
+      }
+    },
+    {
+      "name": "empty",
+      "entry": "report",
+      "args": [
+        []
+      ],
+      "mock": {
+        "tools": {
+          "classify": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.classify"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "no texts"
+        }
+      }
+    }
+  ]
+}

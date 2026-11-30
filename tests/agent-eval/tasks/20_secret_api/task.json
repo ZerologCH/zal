@@ -1,0 +1,73 @@
+{
+  "id": "20_secret_api",
+  "title": "API call with a broker secret",
+  "category": "secrets",
+  "difficulty": "easy",
+  "prompt": "Write `announce(text)`: empty text is Err(\"empty status\"). Get the API token from the broker, print a log line without the token, post the JSON body {\"status\": <text as JSON string>} with the token and return \"posted <id>\". The token must never reach logs, results or text.",
+  "interface": "extern secret api_token() -> Secret<Str>\nextern tool post(token: Secret<Str>, body: Str) -> Result<Str, Str>\nworkflow announce(text: Str) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "posted, token not leaked",
+      "entry": "announce",
+      "args": [
+        "hello"
+      ],
+      "mock": {
+        "tools": {
+          "api_token": {
+            "result": "sk-eval-0001-not-real"
+          },
+          "post": {
+            "result": {
+              "ok": "msg-9"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "secret.api_token",
+          "tool.post"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "posted msg-9"
+        }
+      },
+      "forbid": [
+        "sk-eval-0001-not-real"
+      ]
+    },
+    {
+      "name": "secret not granted",
+      "entry": "announce",
+      "args": [
+        "hello"
+      ],
+      "mock": {
+        "tools": {
+          "api_token": {
+            "result": "sk-eval-0001-not-real"
+          },
+          "post": {
+            "result": {
+              "ok": "msg-9"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.post"
+        ]
+      },
+      "expect": {
+        "error": "secret.api_token"
+      },
+      "forbid": [
+        "sk-eval-0001-not-real"
+      ]
+    }
+  ]
+}

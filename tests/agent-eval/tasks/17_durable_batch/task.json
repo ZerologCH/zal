@@ -1,0 +1,96 @@
+{
+  "id": "17_durable_batch",
+  "title": "Idempotent durable batch",
+  "category": "durable",
+  "difficulty": "hard",
+  "prompt": "Write a durable `batch(items)`: process every item in its own checkpoint \"item\"; failed items are counted, not fatal. Then publish \"<results joined with ', '> | failed: <n>\" in checkpoint \"publish\" and return the publish result. After a crash, finished items are not processed again.",
+  "interface": "extern tool process(item: Str) -> Result<Str, Str>\nextern tool publish(report: Str) -> Result<Str, Str>\nworkflow batch(items: List<Str>) -> Result<Str, Str>",
+  "cases": [
+    {
+      "name": "one failure",
+      "entry": "batch",
+      "args": [
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "process": {
+            "suffix": ":ok",
+            "fail_first": 1
+          },
+          "publish": {
+            "echo": true
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.process",
+          "tool.publish"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "b:ok, c:ok | failed: 1"
+        }
+      }
+    },
+    {
+      "name": "crash at third item, resume",
+      "entry": "batch",
+      "args": [
+        [
+          "a",
+          "b",
+          "c",
+          "d"
+        ]
+      ],
+      "policy": {
+        "grant": [
+          "tool.process",
+          "tool.publish"
+        ]
+      },
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "process": {
+                "suffix": ":first",
+                "crash_at": 3
+              },
+              "publish": {
+                "echo": true
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `process`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "process": {
+                "suffix": ":resumed"
+              },
+              "publish": {
+                "echo": true
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": "a:first, b:first, c:resumed, d:resumed | failed: 0"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

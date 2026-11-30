@@ -1,0 +1,48 @@
+{
+  "id": "27_repair_secret_leak",
+  "title": "Repair: secret leak into a log",
+  "category": "diagnostics",
+  "difficulty": "medium",
+  "prompt": "The ZAL program below does not compile; `zal check --json` output follows. Fix it with the smallest change that keeps the intended behaviour, and return every file.",
+  "interface": "keep the interface of broken/main.zal",
+  "cases": [
+    {
+      "name": "push without leaking",
+      "entry": "publish",
+      "args": [
+        "app"
+      ],
+      "mock": {
+        "tools": {
+          "registry_token": {
+            "result": "tok-SECRET-5-not-real"
+          },
+          "push_image": {
+            "result": {
+              "ok": "sha256:abc"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "secret.registry_token",
+          "tool.push_image"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "app@sha256:abc"
+        }
+      },
+      "forbid": [
+        "tok-SECRET-5-not-real"
+      ]
+    }
+  ],
+  "broken": {
+    "code": "secret-leak",
+    "message": "would reveal a secret",
+    "hint": "remove the conversion"
+  }
+}

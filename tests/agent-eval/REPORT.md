@@ -1,26 +1,59 @@
-# Agent usability evaluation — 2026-11-08
+# Agent eval v2 — report
 
-Eight independent agents (Claude Haiku 5.5, a small model), each with a fresh
-context, got one typical agent task and only `docs/AGENTS.md` (plus SPEC.md
-if needed). Each wrote a ZAL program, checked it with `zal check --json`
-(fix rounds allowed, max 4), and ran it against a mock host. Results were then
-re-verified independently (check, run, extra negative cases).
+Two kinds of results, kept apart. Only measured values are listed.
 
-| Task | First `zal check` ok | Checks until ok | Run correct | Notes |
-|---|---|---|---|---|
-| 01 research step (readonly reads, grep, summarise, budget) | yes | 1 | yes | |
-| 02 deploy with retry, backoff, timeout | yes | 1 | yes | also correct Err when deploy keeps failing |
-| 03 parallel tests (spawn/join, max_parallel) | yes | 1 | yes | also correct when all fail |
-| 04 build DAG (record, parallel, ensure) | yes | 1 | yes | |
-| 05 map aggregation + pure fn | yes | 1 | yes | |
-| 06 race with fallback | yes | 1 | yes | |
-| 07 enum state machine + test block | yes | 1 | yes | `zal test` passes |
-| 08 resumable batch with Map | no | 2 | yes | `return` directly in a match arm was rejected |
+## 1. Reference verification (offline, deterministic)
 
-**7 of 8 compiled on the first attempt, 8 of 8 after at most one repair round;
-8 of 8 behaved correctly.** The one stumbling block was a language rough edge,
-fixed the same day: `return` / `break` / `continue` may now stand directly as a
-match arm.
+Measured 2026-11-30 on the build host (x86_64, 32 cores), debug build of
+`zal` from this commit, `python3 tests/agent-eval/run_eval.py verify`:
 
-Limitations: 8 tasks, one model, tasks written by us; this shows the language
-and docs are learnable for a small model, not a statistically general result.
+| category | tasks | passed |
+|---|---|---|
+| types-results | 6 | 6 |
+| concurrency | 8 | 8 |
+| durable | 5 | 5 |
+| secrets | 3 | 3 |
+| modules | 2 | 2 |
+| diagnostics | 4 | 4 |
+| **total** | **28** | **28** |
+
+- 72 cases, each run on the VM and on Cranelift machine code: **144/144 case
+  runs pass**; results identical on both backends (each is compared with the
+  same expected JSON).
+- 7 crash/resume cases (two runs sharing one journal) show that finished
+  checkpoints are replayed and not executed again (the step results carry a
+  marker of the run that produced them).
+- 7 cases forbid secret values; none appeared in stdout, stderr or the
+  journal files.
+- All 4 repair inputs are rejected with the expected diagnostic code
+  (`effect`, `durable`, `secret-leak`, `module-private`) and fix hint.
+- Wall time of the full verification: 11.0 s.
+- The same 28 references pass `cargo test -p zal-backend-cranelift --test
+  agent_eval` (library path, in-memory journal): 144 case runs.
+
+Raw data: `results/reference-verification.jsonl`, `results/reference-summary.json`.
+
+## 2. Harness self-test
+
+`run_eval.py run --provider oracle` (answers with the reference solutions)
+passes 28/28 at pass@1. This only shows that prompting, file extraction,
+grading and the JSONL output work end to end. It is **not** a model result.
+
+## 3. Model runs (pass@1, repair@2)
+
+No model has been run against v2 yet: this commit adds the tasks and the
+adapters (OpenAI-compatible, Anthropic, Gemini), but no API run was made, so
+there are no scores. Results will be added here from the JSONL files of real
+runs (`run_eval.py report results/run-*.jsonl`), with provider, model, date
+and run id.
+
+| provider | model | date | tasks | pass@1 | repair@2 |
+|---|---|---|---|---|---|
+| — | — | — | — | — | — |
+
+## Earlier study
+
+`REPORT-v1-2026-11-08.md`: the first 8 tasks (now 01–08 here), one small
+model, 7/8 compiled on the first attempt and 8/8 after one repair round. That
+study used a different protocol (agents with tool access and up to four
+check rounds) and is not comparable with v2 pass@1 / repair@2.

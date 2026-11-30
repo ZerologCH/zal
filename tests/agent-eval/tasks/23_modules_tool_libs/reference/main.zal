@@ -1,0 +1,15 @@
+module eval.release_notify
+
+// Orchestrator over two tool libraries with their own namespaces: both
+// define `Config` and a private `format`, without colliding.
+import "lib/tracker.zal" as tracker
+import "lib/chat.zal" as chat
+
+workflow report_failure(service: Str, error: Str) -> Result<Str, Str>
+    requires tool.create_issue, tool.post_message
+    budget { timeout: 1min, max_tool_calls: 4 }
+{
+    let issue = tracker.open(tracker.Config { project: "ops", label: "incident" }, service, error)?
+    let msg = chat.notify(chat.Config { channel: "#ops" }, service + " failed, see " + issue)?
+    Ok(issue + " / " + msg)
+}

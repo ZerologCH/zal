@@ -1,0 +1,15 @@
+module lib.tracker
+
+pub type Config = { project: Str, label: Str }
+
+pub extern tool create_issue(project: Str, title: Str) -> Result<Str, Str>
+
+fn format(c: Config, service: Str, error: Str) -> Str {
+    "[" + c.label + "] " + service + ": " + error
+}
+
+pub task open(c: Config, service: Str, error: Str) -> Result<Str, Str>
+    requires tool.create_issue
+{
+    create_issue(c.project, format(c, service, error))
+}

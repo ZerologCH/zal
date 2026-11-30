@@ -1,0 +1,154 @@
+{
+  "id": "16_durable_release",
+  "title": "Durable release with crash and resume",
+  "category": "durable",
+  "difficulty": "hard",
+  "prompt": "Write a durable `release(repo, regions)`: build (checkpoint \"build\"), test (checkpoint \"test\"; zero passed tests is Err(\"no tests ran\")), then deploy the artifact to every region in its own checkpoint \"deploy\" (retry the deploy twice). Return the deploy results in region order. A crash and resume must not build, test or deploy a finished region again.",
+  "interface": "extern tool build(repo: Str) -> Result<Str, Str>\nextern tool test(artifact: Str) -> Result<Int, Str>\nextern tool deploy(artifact: Str, region: Str) -> Result<Str, Str>\nworkflow release(repo: Str, regions: List<Str>) -> Result<List<Str>, Str>",
+  "cases": [
+    {
+      "name": "no crash",
+      "entry": "release",
+      "args": [
+        "app",
+        [
+          "eu",
+          "us"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "suffix": "@1.0"
+          },
+          "test": {
+            "result": {
+              "ok": 42
+            }
+          },
+          "deploy": {
+            "echo_arg": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.deploy"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": [
+            "eu",
+            "us"
+          ]
+        }
+      }
+    },
+    {
+      "name": "no tests",
+      "entry": "release",
+      "args": [
+        "app",
+        [
+          "eu"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "build": {
+            "suffix": "@1.0"
+          },
+          "test": {
+            "result": {
+              "ok": 0
+            }
+          },
+          "deploy": {
+            "echo_arg": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.deploy"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "no tests ran"
+        }
+      }
+    },
+    {
+      "name": "crash at second deploy, resume",
+      "entry": "release",
+      "args": [
+        "app",
+        [
+          "eu",
+          "us"
+        ]
+      ],
+      "policy": {
+        "grant": [
+          "tool.build",
+          "tool.test",
+          "tool.deploy"
+        ]
+      },
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "build": {
+                "suffix": "@1.0"
+              },
+              "test": {
+                "result": {
+                  "ok": 42
+                }
+              },
+              "deploy": {
+                "suffix": "/first",
+                "crash_at": 2
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `deploy`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "build": {
+                "suffix": "@1.0"
+              },
+              "test": {
+                "result": {
+                  "ok": 42
+                }
+              },
+              "deploy": {
+                "suffix": "/resumed"
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": [
+                "app@1.0/first",
+                "app@1.0/resumed"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

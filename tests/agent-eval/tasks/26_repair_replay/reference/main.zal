@@ -1,0 +1,15 @@
+module eval.repair_replay
+
+extern tool provision(name: Str) -> Result<Str, Str>
+extern tool configure(host: Str) -> Result<Str, Str>
+extern tool register(host: Str) -> Result<Str, Str>
+
+workflow bring_up(name: Str) -> Result<Str, Str>
+    requires tool.provision, tool.configure, tool.register
+    budget { timeout: 30min, max_tool_calls: 10 }
+{
+    let host = checkpoint "provision" { provision(name) }?
+    let conf = checkpoint "configure" { configure(host) }?
+    let id = checkpoint "register" { register(host) }?
+    Ok(host + " " + conf + " " + id)
+}

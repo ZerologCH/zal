@@ -1,0 +1,26 @@
+module eval.least_privilege
+
+// Autoscaler with least privilege: observing needs only the metrics tool,
+// scaling needs the deploy effect. The host policy decides what is granted.
+extern tool read_load(service: Str) -> Result<Int, Str> readonly
+extern deploy scale(service: Str, replicas: Int) -> Result<Str, Str>
+
+task observe(service: Str) -> Result<Int, Str>
+    requires tool.read_load
+{
+    read_load(service)
+}
+
+task scale_up(service: Str) -> Result<Str, Str>
+    requires deploy.scale
+{
+    scale(service, 3)
+}
+
+workflow autoscale(service: Str) -> Result<Str, Str>
+    requires tool.read_load, deploy.scale
+    budget { timeout: 1min, max_tool_calls: 4 }
+{
+    let load = observe(service)?
+    if load > 80 { scale_up(service) } else { Ok("no change at load " + str(load)) }
+}

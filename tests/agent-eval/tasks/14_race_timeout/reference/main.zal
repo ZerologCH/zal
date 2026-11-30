@@ -1,0 +1,21 @@
+module eval.race_timeout
+
+// Ask the live service with a deadline; fall back to the cache.
+extern tool live(q: Str) -> Result<Str, Str> readonly
+extern tool cache(q: Str) -> Result<Str, Str> readonly
+
+workflow answer(q: Str) -> Result<Str, Str>
+    requires tool.live, tool.cache
+    budget { timeout: 10s, max_tool_calls: 4 }
+{
+    let fast = timeout(300ms) { live(q) }
+    // `None`: the deadline passed; `Some(Err)`: the live service failed.
+    let live_answer = match fast { Some(r) => r, None => Err("timeout") }
+    match live_answer {
+        Ok(a) => Ok("live: " + a)
+        Err(_) => {
+            let c = cache(q)?
+            Ok("cached: " + c)
+        }
+    }
+}

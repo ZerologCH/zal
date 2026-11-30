@@ -1,0 +1,92 @@
+{
+  "id": "12_json_extract",
+  "title": "Typed record from a JSON payload",
+  "category": "types-results",
+  "difficulty": "easy",
+  "prompt": "Write `issue(id)`: fetch the issue JSON, read the string fields \"title\" and \"state\" with `json_get_str`; a missing field is Err(\"issue <id>: missing `<field>`\"); state must be \"open\" or \"closed\" (Err(\"issue <id>: unknown state `<state>`\")). Return the `Issue` record.",
+  "interface": "type Issue = { id: Str, title: Str, state: Str }\nextern tool fetch_issue(id: Str) -> Result<Str, Str> readonly\nworkflow issue(id: Str) -> Result<Issue, Str>",
+  "cases": [
+    {
+      "name": "open issue",
+      "entry": "issue",
+      "args": [
+        "42"
+      ],
+      "mock": {
+        "tools": {
+          "fetch_issue": {
+            "result": {
+              "ok": "{\"title\": \"Crash on start\", \"state\": \"open\"}"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch_issue"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": {
+            "id": "42",
+            "title": "Crash on start",
+            "state": "open"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing state",
+      "entry": "issue",
+      "args": [
+        "42"
+      ],
+      "mock": {
+        "tools": {
+          "fetch_issue": {
+            "result": {
+              "ok": "{\"title\": \"Crash\"}"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch_issue"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "issue 42: missing `state`"
+        }
+      }
+    },
+    {
+      "name": "unknown state",
+      "entry": "issue",
+      "args": [
+        "7"
+      ],
+      "mock": {
+        "tools": {
+          "fetch_issue": {
+            "result": {
+              "ok": "{\"title\": \"x\", \"state\": \"wontfix\"}"
+            }
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "tool.fetch_issue"
+        ]
+      },
+      "expect": {
+        "result": {
+          "err": "issue 7: unknown state `wontfix`"
+        }
+      }
+    }
+  ]
+}

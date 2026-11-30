@@ -1,0 +1,15 @@
+module lib.chat
+
+pub type Config = { channel: Str }
+
+pub extern tool post_message(channel: Str, text: Str) -> Result<Str, Str>
+
+fn format(text: Str) -> Str {
+    ":rotating_light: " + text
+}
+
+pub task notify(c: Config, text: Str) -> Result<Str, Str>
+    requires tool.post_message
+{
+    post_message(c.channel, format(text))
+}

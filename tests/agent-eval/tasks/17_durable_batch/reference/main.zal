@@ -1,0 +1,31 @@
+module eval.durable_batch
+
+// Process a batch durably: every item is its own journaled step, so a resume
+// sends no item to the tool twice and keeps the results of finished items.
+extern tool process(item: Str) -> Result<Str, Str>
+extern tool publish(report: Str) -> Result<Str, Str>
+
+workflow batch(items: List<Str>) -> Result<Str, Str>
+    requires tool.process, tool.publish
+    budget { timeout: 10min, max_tool_calls: 50 }
+{
+    let mut done: List<Str> = []
+    let mut failed = 0
+    for item in items {
+        let r = checkpoint "item" { process(item) }
+        match r {
+            Ok(v) => { done = push(done, v) }
+            Err(_) => { failed = failed + 1 }
+        }
+    }
+    let report = join_lines(done) + " | failed: " + str(failed)
+    checkpoint "publish" { publish(report) }
+}
+
+fn join_lines(xs: List<Str>) -> Str {
+    let mut out = ""
+    for x in xs {
+        if out == "" { out = x } else { out = out + ", " + x }
+    }
+    out
+}

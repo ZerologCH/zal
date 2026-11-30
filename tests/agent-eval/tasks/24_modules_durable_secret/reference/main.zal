@@ -1,0 +1,19 @@
+module eval.modules_durable
+
+// Durable steps and secret handling live in a library module; the
+// orchestrator only composes them.
+import "lib/steps.zal" as steps
+
+workflow migrate(db: Str, shards: List<Str>) -> Result<Str, Str>
+    requires secret.admin_key, tool.snapshot, tool.migrate_shard
+    budget { timeout: 30min, max_tool_calls: 20 }
+{
+    let snap = steps.snapshot_once(db)?
+    let key = steps.admin_key()
+    let mut done = 0
+    for s in shards {
+        let _ = steps.run_shard(key, s)?
+        done = done + 1
+    }
+    Ok(snap + ": " + str(done) + " shards")
+}

@@ -1,0 +1,18 @@
+module eval.result_chain
+
+// Quote a purchase: user -> account -> balance check -> optional discount.
+extern tool get_account(user: Str) -> Result<Str, Str> readonly
+extern tool get_balance(account: Str) -> Result<Int, Str> readonly
+extern tool get_discount(account: Str) -> Result<Int, Str> readonly
+
+workflow quote(user: Str, amount: Int) -> Result<Int, Str>
+    requires tool.get_account, tool.get_balance, tool.get_discount
+{
+    ensure amount > 0, "amount must be positive"
+    let account = get_account(user)?
+    let balance = get_balance(account)?
+    ensure balance >= amount, "insufficient funds: " + str(balance)
+    // A missing discount is not an error: it means no discount.
+    let percent = match get_discount(account) { Ok(p) => p, Err(_) => 0 }
+    Ok(amount - amount * percent / 100)
+}

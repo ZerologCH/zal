@@ -1,0 +1,112 @@
+{
+  "id": "24_modules_durable_secret",
+  "title": "Durable steps and secrets in a library module",
+  "category": "modules",
+  "difficulty": "hard",
+  "prompt": "Write `lib/steps.zal` (module lib.steps) with `pub extern secret admin_key() -> Secret<Str>`, private externs `snapshot(db: Str) -> Result<Str, Str>` and `migrate_shard(key: Secret<Str>, shard: Str) -> Result<Str, Str>`, `pub task snapshot_once(db)` (checkpoint \"snapshot\") and `pub task run_shard(key, shard)` (checkpoint \"shard\"). `main.zal` imports it `as steps` and defines durable `migrate(db, shards)`: snapshot once, get the admin key, migrate every shard, return \"<snapshot>: <n> shards\". After a crash nothing finished runs again and the key never reaches the journal.",
+  "interface": "main.zal: workflow migrate(db: Str, shards: List<Str>) -> Result<Str, Str>\nlib/steps.zal as described",
+  "cases": [
+    {
+      "name": "two shards",
+      "entry": "migrate",
+      "args": [
+        "db1",
+        [
+          "s1",
+          "s2"
+        ]
+      ],
+      "mock": {
+        "tools": {
+          "admin_key": {
+            "result": "ak-SECRET-9-not-real"
+          },
+          "snapshot": {
+            "suffix": "@snap"
+          },
+          "migrate_shard": {
+            "echo_arg": 1
+          }
+        }
+      },
+      "policy": {
+        "grant": [
+          "secret.admin_key",
+          "tool.snapshot",
+          "tool.migrate_shard"
+        ]
+      },
+      "expect": {
+        "result": {
+          "ok": "db1@snap: 2 shards"
+        }
+      },
+      "forbid": [
+        "ak-SECRET-9-not-real"
+      ]
+    },
+    {
+      "name": "crash at second shard, resume",
+      "entry": "migrate",
+      "args": [
+        "db1",
+        [
+          "s1",
+          "s2",
+          "s3"
+        ]
+      ],
+      "policy": {
+        "grant": [
+          "secret.admin_key",
+          "tool.snapshot",
+          "tool.migrate_shard"
+        ]
+      },
+      "forbid": [
+        "ak-SECRET-9-not-real"
+      ],
+      "durable": [
+        {
+          "mock": {
+            "tools": {
+              "admin_key": {
+                "result": "ak-SECRET-9-not-real"
+              },
+              "snapshot": {
+                "suffix": "@snap"
+              },
+              "migrate_shard": {
+                "echo_arg": 1,
+                "crash_at": 2
+              }
+            }
+          },
+          "expect": {
+            "error": "mock crash in `migrate_shard`"
+          }
+        },
+        {
+          "mock": {
+            "tools": {
+              "admin_key": {
+                "result": "ak-SECRET-9-not-real"
+              },
+              "snapshot": {
+                "suffix": "@snap2"
+              },
+              "migrate_shard": {
+                "echo_arg": 1
+              }
+            }
+          },
+          "expect": {
+            "result": {
+              "ok": "db1@snap: 3 shards"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
