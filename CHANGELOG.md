@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.3.0 — unreleased (0.3.0-dev)
+
+Modules with namespaces, a language server and agent eval v2. 0.1/0.2
+programs compile and run unchanged (legacy `import a.b` keeps the shared
+namespace; IR stays v1 unless 0.2 features are used).
+
+- Path imports: `import "lib/http.zal" as http { get }` loads a module relative
+  to the importing file (then `--root`, `./zal-src`, `$ZAL_PATH`) with its own
+  namespace; members are `http.get(..)`, `http.Response`, `http.Status.Ok`,
+  also in record literals, types and patterns; names in `{ }` are imported
+  unqualified; the alias defaults to the file stem (SPEC §1).
+- Visibility: `pub fn`, `pub task`, `pub workflow`, `pub type`, `pub struct`,
+  `pub enum`, `pub extern`; private or missing members are compile errors with
+  fix hints. `struct Name { .. }` is another spelling of `type Name = { .. }`.
+  `pub`, `struct` and `as` are contextual words.
+- Same names in different modules do not collide: declarations of
+  path-imported modules are renamed to `<module>__<name>` in the IR; externs
+  keep their host names and may be declared in several modules with the same
+  signature. Diagnostics show source names (`math.add`, `cfg.Config`).
+- Import cycles are errors with the file chain; duplicate declarations in a
+  module are reported before member lookups.
+- `zal lsp` and the new crate `zal-lsp` (`#![forbid(unsafe_code)]`, JSON-RPC
+  2.0 over stdio on `serde_json` + `std::io`): diagnostics with codes, ranges
+  and hints, hover, go-to-definition across import aliases, completion,
+  formatting, quick fixes from compiler hints (SPEC §14).
+- `zal check --json` gains a `code` field (stable diagnostic categories); fix
+  hints moved from the CLI into `zal_compiler::hints`.
+- `zal_compiler::analyze_with`: load, resolve and check with a custom source
+  reader; returns diagnostics and inferred local types (for editors).
+- `zal fmt` prints both import forms and `pub`.
+- Agent eval v2 (tests/agent-eval): 28 tasks in six categories with reference
+  solutions, cases, crash/resume runs and secret-leak checks; `run_eval.py
+  verify` (offline, VM + Cranelift) and `run_eval.py run` (OpenAI-compatible,
+  Anthropic, Gemini; pass@1 and repair@2). Reference verification: 28/28 tasks,
+  144/144 case runs; no model results yet.
+- Tests: golden module diagnostics with hints, VM vs Cranelift differential
+  runs of a four-module program with crash/resume and a `Secret<Str>` across
+  module boundaries, an end-to-end LSP session over pipes.
+
+Migration: none required. Programs that used `pub`, `struct` or `as` as names
+keep working. A file that both declares and imports (in `{ }`) the same name is
+rejected; rename one of them.
+
 ## 0.2.0 — unreleased (0.2.0-dev)
 
 Durable workflows and secrets. 0.1 programs compile to the same IR v1 as

@@ -1,0 +1,19 @@
+module agents.modules
+
+// `import "<path>" as <alias>`: the module keeps its own namespace.
+// `{ open }` additionally imports `open` unqualified.
+import "lib/tracker.zal" as tracker { open }
+
+// Same name as the private `label` in lib/tracker.zal: no collision.
+fn label(t: tracker.Ticket) -> Str {
+    t.id + ": " + t.title
+}
+
+workflow report(title: Str) -> Result<Str, Str>
+    requires tool.create_issue
+    budget { timeout: 1min, max_tool_calls: 2 }
+{
+    let t = open(title)?
+    let again = tracker.open(title + " (copy)")?
+    Ok(label(t) + " / " + again.id)
+}

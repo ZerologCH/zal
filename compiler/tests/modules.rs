@@ -127,3 +127,15 @@ fn diagnostics_use_source_names() {
     assert!(msg.contains("argument 2 of `math.add`") && !msg.contains("__"), "{msg}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn agent_guide_examples_compile() {
+    let dir = repo().join("docs/agents-examples");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "zal")).collect();
+    files.push(dir.join("09_modules/main.zal"));
+    files.sort();
+    for f in &files {
+        compile(f, &[f.parent().unwrap().to_path_buf()]);
+    }
+    assert!(files.len() >= 9, "{files:?}");
+}

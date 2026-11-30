@@ -32,22 +32,32 @@ listed in the changelog; it ships with the 0.2.0 release.
   working for workflows without checkpoints.
 - Also in 0.2: `Secret<T>` and the `secret.*` effect (SPEC §12, SECURITY.md).
 
-## 0.3: editor support and modules
+## 0.3: editor support and modules (implemented, 0.3.0-dev)
 
-- A language server (LSP): diagnostics, hover types, go to definition, rename
-  and the existing fix hints as code actions (SPEC §11).
-- Qualified imports, so larger programs can split into modules without name
-  clashes (SPEC §11).
-- Editor packages with syntax highlighting for common editors.
+Implemented on the main branch and listed in the changelog; ships with the
+0.3.0 release.
+
+- Modules with their own namespaces: `import "lib/http.zal" as http { get }`,
+  `pub` visibility, cycle detection, `$ZAL_PATH` search; same names in
+  different modules no longer clash (SPEC §1).
+- A language server (`zal lsp`): diagnostics with codes, ranges and fix hints,
+  hover with types and effects, go to definition across modules, completion,
+  formatting, and the fix hints as code actions (SPEC §14).
+- Agent eval v2: 28 tasks with reference solutions verified on the VM and
+  Cranelift, and a harness for measuring models (tests/agent-eval).
+
+Still open before 0.3.0: rename in the language server, editor packages with
+syntax highlighting for common editors, and the first measured model runs of
+agent eval v2.
 
 ## 0.4: richer language
 
-- Generics in user code (SPEC §11).
-- Closures (SPEC §11).
+- Generics in user code (SPEC §13).
+- Closures (SPEC §13).
 - Nested budgets: a sub-block can get its own, tighter timeout and call limits
-  inside a workflow budget (SPEC §11).
+  inside a workflow budget (SPEC §13).
 - Memory, token and cost budgets in addition to time, parallelism and tool
-  calls (SPEC §11).
+  calls (SPEC §13).
 
 ## Towards 1.0: stability
 

@@ -1,4 +1,4 @@
-# ZAL Language Specification — v0.2 (stage-0)
+# ZAL Language Specification — v0.3 (stage-0)
 
 Status: implemented by the stage-0 compiler in `compiler/` and the VM in `vm/`.
 Everything in this document is covered by the test suite (`cargo test`) unless
@@ -6,18 +6,57 @@ marked *reserved*. Nothing here describes features that do not exist yet.
 
 ## 1. Source files and modules
 
-A source file has the extension `.zal`, is UTF-8, and starts with a module header:
+A source file has the extension `.zal`, is UTF-8, and starts with a module
+header, followed by its imports:
 
 ```zal
-module scheduler.dag
-import core.util          // loads <root>/core/util.zal
+module app.release
+import "lib/http.zal" as http          // own namespace: http.get(..), http.Response
+import "lib/util.zal" { slugify }      // alias `util`, plus `slugify` unqualified
+import scheduler.dag                   // legacy form: shared namespace
 ```
 
-`import a.b.c` loads `a/b/c.zal` from the first import root that has it (the
-importing file's directory, `./zal-src`, `$ZAL_PATH`, or `--root`). The loaded
-file must declare `module a.b.c`. In v0.1 all top-level names share one global
-namespace; declaring a name twice is an error. Qualified access (`dag.Node`) is
-reserved for v0.2.
+**Path imports (0.3).** `import "<path>" [as <alias>] [{ name, ... }]` loads
+`<path>` (`.zal` is appended when missing) relative to the importing file;
+when it is not there, the import roots are tried in order: `--root`, the entry
+file's directory, `./zal-src`, then every directory of `$ZAL_PATH`. Absolute
+paths are used as they are. The module keeps its **own namespace**:
+
+- its public members are reached through the alias: `http.get(url)`,
+  `http.Response`, `http.Status.Ok`, `http.Response { .. }`, and in patterns
+  `http.Status.Ok`;
+- names listed in `{ }` are also visible unqualified;
+- without `as`, the alias is the file name without `.zal` (`util` above);
+- an alias cannot be used as a variable or parameter name, and two imports
+  cannot share an alias.
+
+**Visibility.** Only declarations marked `pub` (`pub fn`, `pub task`,
+`pub workflow`, `pub type`, `pub struct`, `pub enum`, `pub extern`) can be
+reached from another module; everything else is private to its file. Accessing
+a private or missing member is a compile error naming the module, with a fix
+hint. Two modules may declare the same name (`helper`, `Config`) without
+conflict. A name listed in `{ }` must not also be declared in the importing
+module or be imported from a second module.
+
+**Externs across modules.** An extern names a host operation; its host name
+and effect (`tool.build`) do not depend on the module. Several modules may
+declare the same host extern if the declarations agree exactly; they then
+refer to one host operation. Diverging declarations are an error.
+
+**Import cycles** are compile errors that print the chain of files
+(`import cycle: main.zal -> a.zal -> b.zal -> a.zal`).
+
+**Legacy imports.** `import a.b.c` loads `a/b/c.zal` from the first import
+root that has it; the file must declare `module a.b.c`. All top-level names of
+the entry module and of every module loaded this way share one global
+namespace (declaring a name twice is an error) and `pub` has no effect there;
+0.1/0.2 programs keep compiling unchanged. Cycles consisting only of legacy
+imports remain allowed.
+
+The resolution of modules is the same in `zal check`, `zal build`, `zal run`
+(VM and machine-code backends), `zal ir` and `zal lsp`. Implementation note:
+declarations of path-imported modules are renamed to `<module>__<name>` in the
+IR (externs keep their host names); diagnostics use source names.
 
 Comments start with `//` and run to the end of the line.
 
@@ -32,6 +71,8 @@ Comments start with `//` and run to the end of the line.
   true false assert break continue`. `test` is contextual (only before a string at
   the top level), so a tool may be called `test`. `checkpoint` is contextual too
   (only directly before a string, §11); `checkpoint(...)` stays an ordinary call.
+  `pub` (before a declaration), `struct` (before `Name {`) and `as` (in an
+  import) are contextual as well and stay usable as names.
 
 Newlines are not tokens, but a call `f(...)`, an index `x[...]` and a binary `-`
 do not continue across a line break. `a\n(b)` is two statements.
@@ -39,9 +80,12 @@ do not continue across a line break. `a\n(b)` is two statements.
 ## 3. Grammar (EBNF)
 
 ```ebnf
-file      = "module" dotted { "import" dotted } { item } ;
-item      = record | enum | extern | func | test ;
-record    = "type" IDENT "=" "{" [ field { "," field } [","] ] "}" ;
+file      = "module" dotted { import } { item } ;
+import    = "import" dotted                                   (* legacy, shared namespace *)
+          | "import" STRING [ "as" IDENT ] [ "{" IDENT { "," IDENT } "}" ] ;
+item      = [ "pub" ] ( record | enum | extern | func ) | test ;
+record    = "type" IDENT "=" "{" [ field { "," field } [","] ] "}"
+          | "struct" IDENT "{" [ field { "," field } [","] ] "}" ;
 field     = IDENT ":" type ;
 enum      = "enum" IDENT "{" [ variant { "," variant } [","] ] "}" ;
 variant   = IDENT [ "(" type ")" ] ;
@@ -52,7 +96,7 @@ clause    = "requires" effect { "," effect }
           | "budget" "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
 effect    = KIND "." ( IDENT | "*" ) ;
 params    = "(" [ IDENT ":" type { "," IDENT ":" type } ] ")" ;
-type      = IDENT [ "<" type { "," type } ">" ] | "(" [ type { "," type } ] ")" ;
+type      = [ ALIAS "." ] IDENT [ "<" type { "," type } ">" ] | "(" [ type { "," type } ] ")" ;
 
 block     = "{" { stmt } [ expr ] "}" ;
 stmt      = "let" ["mut"] ( IDENT | "(" IDENT { "," IDENT } ")" ) [ ":" type ] "=" expr
@@ -75,11 +119,12 @@ primary   = INT | DUR | STRING | "true" | "false" | "(" ")" | "(" expr ")"
           | "timeout" "(" expr ")" block
           | "retry" "(" expr [ "," "backoff" ":" expr ] ")" block
           | "checkpoint" STRING block                       (* §11 *)
-          | path [ "(" args ")" ] | UPPER_IDENT "{" fieldinit { "," fieldinit } "}" ;
+          | path [ "(" args ")" ] | [ ALIAS "." ] UPPER_IDENT "{" fieldinit { "," fieldinit } "}" ;
+path      = [ ALIAS "." ] IDENT { "." IDENT } ;                (* ALIAS: an import alias *)
 if        = "if" expr block [ "else" ( if | block ) ] ;
 match     = "match" expr "{" { pattern "=>" expr [","] } "}" ;
 pattern   = "_" | IDENT | INT | "-" INT | STRING | "true" | "false"
-          | UPPER_PATH [ "(" IDENT ")" ] ;
+          | [ ALIAS "." ] UPPER_PATH [ "(" IDENT ")" ] ;
 ```
 
 Binary precedence, lowest first: `||`, `&&`, `== !=`, `< <= > >=`, `+ -`, `* / %`.
@@ -381,5 +426,24 @@ them.
 
 ## 13. Reserved for later versions
 
-Qualified imports, generics in user code, closures, nested budgets,
-memory/token/cost budgets, LSP.
+Generics in user code, closures, nested budgets, memory/token/cost budgets,
+re-exports (`pub import`), glob imports.
+
+## 14. Tooling: diagnostics and the language server
+
+`zal check --json` prints one JSON object per diagnostic: `file`, `line`, `col`
+(0 when only the line is known), `severity`, `message`, `hint` (a fix
+suggestion or `null`) and `code`, a stable category: `syntax`, `type`,
+`unknown-name`, `effect`, `budget`, `match`, `durable`, `secret-leak`,
+`module-not-found`, `module-private`, `module-no-member`, `module-cycle`,
+`module-syntax`, `name-collision`, `extern-conflict`, `check`. The message text
+stays authoritative; codes group messages.
+
+`zal lsp` (also the `zal-lsp` binary) is a Language Server (LSP 3.17, JSON-RPC
+2.0 over stdio, full document sync). It publishes diagnostics with code, range
+and hint on open, change and save (problems inside imported modules appear on
+the import line), and answers hover (signatures, effects, checkpoints,
+`Secret<T>`, inferred local types), go-to-definition (also through import
+aliases), completion (keywords, effects, `alias.` members, enum variants,
+record fields, builtins), formatting (the `zal fmt` formatter) and code actions
+(fix hints as quick fixes). Open, unsaved buffers are used for imports.

@@ -33,7 +33,7 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 
 ## Status
 
-Version 0.2.0-dev, stage 0, working and tested:
+Version 0.3.0-dev, stage 0, working and tested:
 
 - compiler (types, effects, capabilities), IR v1/v2 with verifier, VM;
 - **durable workflows** (0.2): `checkpoint "step" { ... }` journals completed
@@ -41,6 +41,12 @@ Version 0.2.0-dev, stage 0, working and tested:
   with a static replay-safety check and host protocol v2 (SPEC §11);
 - **secrets** (0.2): `Secret<T>` from `extern secret` through the broker,
   statically leak-checked and redacted at run time (SPEC §12);
+- **modules** (0.3): `import "lib/http.zal" as http { get }` with one
+  namespace per module, `pub` visibility, cycle detection and `$ZAL_PATH`
+  search; same names in different modules do not collide (SPEC §1);
+- **language server** (0.3): `zal lsp` with diagnostics (codes, ranges, fix
+  hints), hover, go-to-definition across modules, completion, formatting and
+  quick fixes (SPEC §14);
 - primary backends: the **VM** and **Cranelift** machine code (`--backend
   cranelift`, JIT or AOT via `zal build … --backend cranelift -o app` against
   `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2
@@ -51,13 +57,17 @@ Version 0.2.0-dev, stage 0, working and tested:
   with a clear error. The older `zal native` (Rust source on `zal-rt`) is a
   frozen reference backend as well;
 - automatic parallelization of independent `readonly` tool calls;
-- `zal fmt`, `zal check --json` with fix hints, agent cheat sheet
-  (docs/AGENTS.md) — 7 of 8 agent tasks written correctly on the first try by
-  a small model (tests/agent-eval/REPORT.md);
+- `zal fmt`, `zal check --json` with fix hints and diagnostic codes, agent
+  cheat sheet (docs/AGENTS.md);
+- agent eval v2 (tests/agent-eval): 28 tasks in six categories whose reference
+  solutions are verified offline on the VM and Cranelift (28/28, 144/144 case
+  runs), plus a harness for pass@1 / repair@2 runs against OpenAI-compatible,
+  Anthropic and Gemini models (no model results reported yet; the earlier
+  8-task study is in REPORT-v1-2026-11-08.md);
 - VM vs native differential suite (tests/differential) and IR fuzzing.
 
-Memory safety, honestly: `zal-ir`, `zal-compiler` and `zal-cli` contain no
-`unsafe` (`#![forbid(unsafe_code)]`). Production `unsafe` lives in the VM
+Memory safety, honestly: `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp` and
+`zal-prof` contain no `unsafe` (`#![forbid(unsafe_code)]`). Production `unsafe` lives in the VM
 (unchecked operand stack after IR verification, the native-code ABI, the
 allocator), the Cranelift JIT glue and the frozen x64 JIT; the breakdown per
 crate is in [ARCHITECTURE.md](ARCHITECTURE.md#unsafe-code).
@@ -82,6 +92,8 @@ cargo test                                   # full suite
 $Z native examples/dag_pipeline.zal          # native binary (prints its path)
 $Z fmt examples/dag_pipeline.zal             # canonical formatting
 $Z check --json examples/build_verify.zal    # machine-readable diagnostics
+$Z run tests/modules/app/main.zal --entry total --args '[7]'   # four modules, own namespaces
+$Z lsp                                       # language server on stdio (configure it in the editor)
 
 # durable run: crash in the second deploy, then resume (build/test are replayed)
 J=$(mktemp -d)

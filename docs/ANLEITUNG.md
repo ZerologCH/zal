@@ -495,7 +495,7 @@ zal check docs/anleitung-beispiele/fehler/e2_requires.zal --json
 ```
 
 ```json
-{"file":"...e2_requires.zal","line":4,"col":0,"severity":"error","message":"calling `build` needs capability `tool.build`; add `requires tool.build` to `t`","hint":"add `requires tool.build` to `t`"}
+{"file":"...e2_requires.zal","line":4,"col":0,"severity":"error","message":"calling `build` needs capability `tool.build`; add `requires tool.build` to `t`","hint":"add `requires tool.build` to `t`","code":"effect"}
 ```
 
 Pro Diagnose eine JSON-Zeile mit `file`, `line`, `col`, `severity`, `message` und einem Korrekturvorschlag in `hint`. Bei Erfolg kommt `{"ok":true,"module":...}`. Ein Agent schreibt, prüft, liest `hint`, korrigiert und wiederholt.

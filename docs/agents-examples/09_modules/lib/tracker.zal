@@ -1,0 +1,17 @@
+module lib.tracker
+
+// A tool library: only `pub` declarations are visible to importers.
+pub type Ticket = { id: Str, title: Str }
+
+pub extern tool create_issue(title: Str) -> Result<Str, Str>
+
+fn label(title: Str) -> Str {
+    "[agent] " + title
+}
+
+pub task open(title: Str) -> Result<Ticket, Str>
+    requires tool.create_issue
+{
+    let id = create_issue(label(title))?
+    Ok(Ticket { id: id, title: title })
+}

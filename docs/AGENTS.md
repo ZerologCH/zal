@@ -7,13 +7,14 @@ each one passes `zal check`. Blocks marked `fragment` are not standalone.
 ## 1. File skeleton
 
 ```text
-fragment: first line of every file
+fragment: first lines of a file
 module agents.research_step        // required, first line
-import scheduler.dag               // optional: loads zal-src/scheduler/dag.zal
+import "lib/tracker.zal" as tracker // optional: a module with its own namespace
 ```
 
-- `import a.b` loads `a/b.zal` from the file's directory, `./zal-src`, `$ZAL_PATH` or `--root`. The file must declare `module a.b`.
-- One global namespace: declaring a name twice is an error. Comments are `//`.
+- Imports come right after `module`. Prefer `import "path.zal" as name`: the path is relative to the importing file (then `--root`, `./zal-src`, `$ZAL_PATH`); members are `name.f(...)`, `name.Type`, `name.Enum.Variant`. Section 14.
+- `import a.b` (legacy) loads `a/b.zal` from the import roots into one shared namespace; the file must declare `module a.b`.
+- Within one module (and across legacy imports) a name may be declared only once. Comments are `//`.
 
 Complete: `01_skeleton.zal`.
 
@@ -257,9 +258,16 @@ Messages are copied from `zal check` output, the wording of `compiler/src/check.
 | `` argument 1 of `post` expects `Str`, found `Secret<Str>`: a secret can only be passed to a parameter declared `Secret<T>` `` | secret into a plain parameter | declare the parameter `Secret<Str>` |
 | `` checkpoint `k` cannot return a secret (`Secret<Str>`): ... `` | secret as a checkpoint result | fetch the secret after the checkpoint |
 
+| `` `clean` is private to module `names` ("lib/names.zal") `` | the member is not `pub` | call a `pub` member, or add `pub` in that file |
+| `` module `math` ("math.zal") has no `ad` `` | typo in `alias.member` | use the name from the hint |
+| `` module `lib/x.zal` not found (looked in ...) `` | wrong import path | the path is relative to the importing file |
+| `import cycle: main.zal -> a.zal -> b.zal -> a.zal` | two modules import each other | move the shared part into a third module |
+| `` `helper` is imported from "util.zal" and also declared in this module `` | name in `{ }` collides with a local declaration | drop it from `{ }` and use `util.helper` |
+| `` `math` is the alias of an import and cannot name a variable `` | `let math = ...` with `import ... as math` | rename the variable |
+
 ## 12. Pre-submit checklist
 
-1. `module` is the first line.
+1. `module` is the first line, imports follow directly.
 2. Every tool and task called is in `requires` (transitively).
 3. No `requires`, tool call or budget in `fn`.
 4. Reassigned variables are `let mut`. No `xs[i] = v`.
@@ -267,7 +275,8 @@ Messages are copied from `zal check` output, the wording of `compiler/src/check.
 6. Every `match` is exhaustive. Every `map_get`/`get` result is matched.
 7. With checkpoints: every tool call of the workflow sits inside a checkpoint.
 8. Secrets only flow into `Secret<T>` parameters.
-9. Run `zal check file.zal`.
+9. Members used from another module are `pub` there; call them as `alias.name`.
+10. Run `zal check file.zal` (or keep `zal lsp` running in the editor).
 
 ## 13. Worked example
 
@@ -302,3 +311,34 @@ File: `docs/agents-examples/06_research_step.zal` (`zal check` passes).
 
 > Since 2026-11-08: `return`, `break` and `continue` may stand directly as a
 > `match` arm (`Err(e) => return Err(e),`); wrapping them in `{ }` is no longer needed.
+
+## 14. Modules: path imports and `pub`
+
+```text
+fragment: lib/tracker.zal
+module lib.tracker
+pub type Ticket = { id: Str, title: Str }
+pub extern tool create_issue(title: Str) -> Result<Str, Str>
+fn label(title: Str) -> Str { "[agent] " + title }     // private
+pub task open(title: Str) -> Result<Ticket, Str> requires tool.create_issue { ... }
+```
+
+```text
+fragment: main.zal
+module agents.modules
+import "lib/tracker.zal" as tracker { open }   // `open` also unqualified
+fn label(t: tracker.Ticket) -> Str { t.id }     // no clash with tracker's label
+workflow w(t: Str) -> Result<Str, Str> requires tool.create_issue {
+    let a = open(t)?                             // selective import
+    let b = tracker.open(t)?                     // qualified
+    Ok(label(a) + b.id)
+}
+```
+
+- Only `pub` declarations are visible outside their file: `pub fn/task/workflow/type/struct/enum/extern`.
+- Qualified forms: `alias.f(x)`, `alias.Type`, `alias.Type { a: 1 }`, `alias.Enum.Variant`, and the same in patterns.
+- The caller still needs the effects of everything it calls: `requires tool.create_issue` names the host effect, not the module.
+- An extern may be declared in several modules with the identical signature; it is one host tool.
+- No cycles between modules; no variable may be called like an alias.
+
+Complete: `09_modules/main.zal` with `09_modules/lib/tracker.zal`.

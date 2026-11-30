@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
- .zal source ──► lexer ─► parser ─► AST ─► check+lower ─► ZAL IR v1 (JSON, versioned)
+ .zal source ──► lexer ─► parser ─► AST ─► modules ─► check+lower ─► ZAL IR v1/v2 (JSON, versioned)
                                          (types, effects,                │
                                           capabilities,                   ▼
                                           lambda lifting)        ZAL VM (vm/)
@@ -20,13 +20,14 @@
 | Path | Crate | Role |
 |---|---|---|
 | `ir/` | `zal-ir` | IR v1 data model, JSON (de)serialization, version check, disassembler |
-| `compiler/` | `zal-compiler` | lexer, parser, AST, type/effect checker fused with bytecode emission, module loader |
+| `compiler/` | `zal-compiler` | lexer, parser, AST, module loader and name resolution (`modules.rs`), type/effect checker fused with bytecode emission, formatter, fix hints and diagnostic codes |
 | `vm/` | `zal-vm` | stack VM with cooperative fibers, host ABI (`Host`, `Broker`, protocol v2), JSON marshalling, journal stores (`JournalStore`, in-memory, file) |
 | `backends/cranelift/` | `zal-backend-cranelift` | primary machine-code backend: verified IR → Cranelift → JIT or AOT object |
 | `backends/x64/` | `zal-backend-x64` | own x86-64 encoder/JIT/ELF writer; **optional, frozen at 0.1 (IR v1)**, refuses IR v2 |
 | `runtime/aot/` | `zal-aot` | `libzal_aot.a`: runtime for AOT executables (VM dispatcher + host) |
 | `rt/` | `zal-rt` | runtime of the frozen reference backend `zal native` (generated Rust) |
-| `tools/cli/` | `zal-cli` | `zal check / build / ir / run / test / bench` |
+| `tools/cli/` | `zal-cli` | `zal check / fmt / build / ir / run / test / bench / lsp` |
+| `tools/lsp/` | `zal-lsp` | language server: JSON-RPC 2.0 over stdio on `serde_json` + `std::io`, diagnostics, hover, definition, completion, formatting, code actions |
 | `zal-src/` | — | ZAL code: the orchestration logic itself (`scheduler/dag.zal`) |
 
 ## Where logic lives
@@ -48,6 +49,19 @@ VM only provides mechanisms.
 | Secret plaintext | only in `Value::Secret` and the host argument path |
 
 ## Compiler
+
+Modules (`modules.rs`) run before the checker. The loader follows both import
+forms from the entry file, detects cycles (with the file chain) and reads
+sources through a callback, so the language server can supply unsaved
+buffers. Name resolution then gives every path-imported module its own
+namespace: its declarations are renamed to `<module>__<name>` (valid
+identifiers for the VM, Cranelift and native code) and every reference in the
+AST is rewritten, after checking `pub` visibility and selective imports.
+Externs keep their host names (several modules may declare the same one).
+The checker, IR, VM and backends therefore see one flat namespace without
+collisions, and diagnostics are translated back to the names used in the file
+they point into. Legacy `import a.b` modules keep sharing the global
+namespace unchanged.
 
 One pass per function: every expression is typed by unification and lowered to
 stack bytecode in the same walk. Concurrent blocks are lambda-lifted into
@@ -99,12 +113,12 @@ Cranelift.
 
 | Crate | `unsafe` sites | What for |
 |---|---|---|
-| `zal-ir`, `zal-compiler`, `zal-cli`, `zal-prof` | 0 | `#![forbid(unsafe_code)]` |
+| `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp`, `zal-prof` | 0 | `#![forbid(unsafe_code)]` |
 | `zal-vm` | 68 (`native.rs` 32, `rt.rs` 20, `lib.rs` 10, `alloc.rs` 5, `value.rs` 1) | unchecked operand-stack access proven by the IR verifier, the `extern "C"` runtime ABI for machine code, the size-class allocator, moving values into one `Rc<[Value]>` |
 | `zal-backend-cranelift` | 4 | calling JIT-compiled function pointers, JIT memory |
 | `zal-backend-x64` (frozen) | 10 | own W^X JIT memory (`mmap`/`mprotect`), function pointers |
 | `zal-rt`, `zal-aot` | 8, 2 | allocator and C entry point of the frozen reference backend and AOT executables |
 
 Counted as `unsafe { }` blocks, `unsafe fn` and `unsafe impl` in `src/`
-(tests excluded). The 0.2 features (checkpoint, journal stores, secrets) added
-none.
+(tests excluded). The 0.2 features (checkpoint, journal stores, secrets) and the 0.3
+features (modules, language server) added none.
