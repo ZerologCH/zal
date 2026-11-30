@@ -136,6 +136,18 @@ pub fn hint(d: &Diag, mods: &[Module]) -> Option<String> {
     if m.starts_with("empty `parallel`") || m.starts_with("empty `race`") {
         return Some("add at least one branch expression".into());
     }
+    if m.contains("is not replay-safe") {
+        if m.starts_with("call of `") {
+            return Some(format!("wrap the call in `checkpoint \"<step>\" {{ {q0}(...) }}` so its result is journaled and replayed instead of running again"));
+        }
+        if m.starts_with("`now_ms()`") {
+            return Some("read the time inside a checkpoint: `let t = checkpoint \"started\" { now_ms() }` (the journal keeps the first value)".into());
+        }
+        if m.starts_with("`sleep`") {
+            return Some("put the wait inside the checkpoint it belongs to, e.g. `checkpoint \"cooldown\" { sleep(30s) }`, so a resume does not wait again".into());
+        }
+        return Some("move the timing-dependent block into a `checkpoint` so its outcome is journaled, or make the workflow non-durable".into());
+    }
     if m.starts_with("`checkpoint` is not allowed in pure") {
         let f = q.get(1).map(String::as_str).unwrap_or("").trim_start_matches("fn ");
         return Some(format!("change `fn {f}` to `task {f}`"));
@@ -528,6 +540,14 @@ mod tests {
     fn immutable_assign() {
         let (_, h) = hint_for("module t\nfn f() -> Int {\n    let x = 1\n    x = 2\n    x\n}\n");
         assert_eq!(h.unwrap(), "declare it with `let mut x = ...`");
+    }
+
+    #[test]
+    fn replay_hazard_suggests_checkpoint() {
+        let src = "module t\nextern tool deploy(x: Str) -> Result<Str, Str>\nworkflow w() -> Result<Str, Str> requires tool.deploy {\n    let a = checkpoint \"a\" { deploy(\"x\") }?\n    deploy(a)\n}\n";
+        let (m, h) = hint_for(src);
+        assert!(m.contains("call of `deploy` in durable `w` is not replay-safe"), "{m}");
+        assert!(h.unwrap().contains("checkpoint \"<step>\" { deploy(...) }"));
     }
 
     #[test]

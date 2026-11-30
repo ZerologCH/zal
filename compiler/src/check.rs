@@ -58,8 +58,23 @@ struct FnCtx {
     params: Vec<(String, Ty)>,
     /// Every slot declaration: (slot, type, hidden temp without a real type).
     decls: Vec<(u16, Ty, bool)>,
+    /// Facts for the replay-safety analysis (see `replay_check`).
+    replay: Replay,
 }
 
+/// Per function, for the replay-safety analysis: what its *replayed* code
+/// does, i.e. everything outside `checkpoint` bodies (each body is its own
+/// lifted function and is analysed on its own).
+#[derive(Default)]
+struct Replay {
+    has_ckpt: bool,
+    /// (line, construct, why it breaks replay).
+    hazards: Vec<(u32, String, &'static str)>,
+    /// Functions called or spawned from replayed code: (callee, line).
+    edges: Vec<(u32, u32)>,
+    file: String,
+    name: String,
+}
 
 const RECOGNIZED_EFFECT_KINDS: &[&str] = &["tool", "net", "file", "secret", "worker", "deploy"];
 
@@ -80,6 +95,8 @@ pub struct Compiler {
     pending_take: Option<u16>,
     /// Type of every source expression (by address), for the native backend.
     pub types: HashMap<usize, Ty>,
+    /// Replay facts per function index.
+    replay: HashMap<u32, Replay>,
     /// Every checkpoint: (body function, file, line, step name).
     ckpts: Vec<(u32, String, u32, String)>,
 }
@@ -119,6 +136,7 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
         ctx: vec![],
         pending_take: None,
         types: HashMap::new(),
+        replay: HashMap::new(),
         ckpts: vec![],
     };
     let mut errors = Vec::new();
@@ -139,6 +157,7 @@ pub fn compile_typed(modules: &[Module], fuse_ops: bool) -> Result<(ir::Program,
     if !errors.is_empty() {
         return Err(errors);
     }
+    errors.extend(c.replay_check());
     errors.extend(c.ckpt_types_check());
     if !errors.is_empty() {
         return Err(errors);
@@ -662,6 +681,7 @@ impl Compiler {
             lifted: 0,
             params: named.clone(),
             decls: vec![],
+            replay: Replay { file: self.file.clone(), name: f.name.clone(), ..Replay::default() },
         });
         for (n, t) in &named {
             self.declare_local(n, t.clone(), false);
@@ -669,7 +689,8 @@ impl Compiler {
         let t = self.block(&f.body)?;
         self.unify(&ret, &t, f.body.line, &format!("return value of `{}`", f.name))?;
         self.emit(Op::Ret, f.line);
-        let c = self.ctx.pop().unwrap();
+        let mut c = self.ctx.pop().unwrap();
+        self.replay.insert(idx, std::mem::take(&mut c.replay));
         let slot_tags = self.slot_tags(&c);
         self.out[idx as usize] = Some(ir::Function {
             name: f.name.clone(),
@@ -744,6 +765,7 @@ impl Compiler {
             lifted: 0,
             params: params.clone(),
             decls: vec![],
+            replay: Replay { file: self.file.clone(), name: name.clone(), ..Replay::default() },
         });
         for (n, t) in &params {
             self.declare_local(n, t.clone(), false);
@@ -754,9 +776,10 @@ impl Compiler {
         };
         self.unify(&ret, &t, line, "concurrent block")?;
         self.emit(Op::Ret, line);
-        let c = self.ctx.pop().unwrap();
+        let mut c = self.ctx.pop().unwrap();
         let slot_tags = self.slot_tags(&c);
         let idx = self.out.len() as u32;
+        self.replay.insert(idx, std::mem::take(&mut c.replay));
         let rt = self.prune(&ret);
         self.out.push(Some(ir::Function {
             name,
@@ -776,6 +799,7 @@ impl Compiler {
 
     fn spawn_lifted(&mut self, body: LiftBody, line: u32) -> CResult<Ty> {
         let (idx, caps, t) = self.lift(body, line)?;
+        self.cx().replay.edges.push((idx, line));
         // `spawn f(a, b)` with plain variables as arguments: the lifted body is
         // only `LoadLocal(param)...; Call(f, n); Ret`. Spawn `f` directly with
         // the captured values (same values, same order; reading a captured
@@ -1291,6 +1315,7 @@ impl Compiler {
                 if es.is_empty() {
                     return self.err(line, "empty `race` block");
                 }
+                self.hazard(line, "`race`", "its winner depends on timing, so a resume can take another branch");
                 let t = self.fresh();
                 for x in es {
                     let bt = self.spawn_lifted(LiftBody::Expr(x), x.line)?;
@@ -1300,6 +1325,7 @@ impl Compiler {
                 Ok(t)
             }
             ExprKind::Timeout { dur, body } => {
+                self.hazard(line, "`timeout`", "its outcome depends on timing, so a resume can take another branch");
                 let t = self.spawn_lifted(LiftBody::Block(body), line)?;
                 let dt = self.expr(dur)?;
                 self.unify(&Ty::Dur, &dt, line, "timeout duration")?;
@@ -1318,6 +1344,7 @@ impl Compiler {
                 self.emit(Op::Const(zero), line);
                 self.emit(Op::StoreLocal(i), line);
                 let (fidx, caps, t) = self.lift(LiftBody::Block(body), line)?;
+                self.cx().replay.edges.push((fidx, line));
                 let (ok, er) = (self.fresh(), self.fresh());
                 self.unify(&Ty::Result(Box::new(ok), Box::new(er)), &t, line, "a `retry` body must produce a Result")?;
                 let r = self.temp();
@@ -1398,9 +1425,73 @@ impl Compiler {
         self.emit(Op::CkptLeave(fidx), line);
         let end = self.here();
         self.patch(j, end);
+        self.cx().replay.has_ckpt = true;
         let file = self.file.clone();
         self.ckpts.push((fidx, file, line, name.to_string()));
         Ok(t)
+    }
+
+    /// Record something that must not run in replayed code of a durable function.
+    fn hazard(&mut self, line: u32, what: &str, why: &'static str) {
+        self.cx().replay.hazards.push((line, what.to_string(), why));
+    }
+
+    /// Replay safety (SPEC §11.1). A function is *durable* when its replayed
+    /// code (everything outside checkpoint bodies) reaches a checkpoint,
+    /// directly or through calls and concurrent blocks. Replayed code runs
+    /// again on every resume, so in durable functions, and in everything they
+    /// call from replayed code, it must not contain host calls (except
+    /// `secret` externs, whose opaque values cannot steer control flow),
+    /// `now_ms`, `sleep`, `race`, `timeout` or `await_any`.
+    fn replay_check(&self) -> Vec<Diag> {
+        let mut durable: HashSet<u32> = self.replay.iter().filter(|(_, r)| r.has_ckpt).map(|(i, _)| *i).collect();
+        loop {
+            let more: Vec<u32> = self.replay.iter().filter(|(i, r)| !durable.contains(i) && r.edges.iter().any(|(g, _)| durable.contains(g))).map(|(i, _)| *i).collect();
+            if more.is_empty() {
+                break;
+            }
+            durable.extend(more);
+        }
+        // Everything replayed code of a durable function reaches, with the
+        // durable function it is reached from (for the message).
+        let mut root: HashMap<u32, u32> = durable.iter().map(|d| (*d, *d)).collect();
+        let mut order: Vec<u32> = durable.iter().copied().collect();
+        order.sort();
+        let mut queue = order.clone();
+        while let Some(f) = queue.pop() {
+            let r = root[&f];
+            if let Some(info) = self.replay.get(&f) {
+                for (g, _) in &info.edges {
+                    if !root.contains_key(g) {
+                        root.insert(*g, r);
+                        queue.push(*g);
+                    }
+                }
+            }
+        }
+        let base = |n: &str| n.split('$').next().unwrap_or(n).to_string();
+        let mut fs: Vec<(&u32, &u32)> = root.iter().collect();
+        fs.sort();
+        let mut out = Vec::new();
+        for (f, r) in fs {
+            let Some(info) = self.replay.get(f) else { continue };
+            let durable_name = base(&self.replay[r].name);
+            for (line, what, why) in &info.hazards {
+                // A concurrent block of the durable function itself reads as that function.
+                let msg = if durable.contains(f) || base(&info.name) == durable_name {
+                    format!("{what} in durable `{durable_name}` is not replay-safe: {why} on resume; move it into a `checkpoint` block")
+                } else {
+                    format!(
+                        "{what} in `{}` is not replay-safe: durable `{durable_name}` calls it outside a checkpoint, and {why} on resume; move the call into a `checkpoint` block",
+                        base(&info.name)
+                    )
+                };
+                out.push(Diag { file: info.file.clone(), line: *line, col: 0, msg });
+            }
+        }
+        out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        out.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.msg == b.msg);
+        out
     }
 
     /// Checkpoint types settle only after inference: check them once more.
@@ -1540,13 +1631,19 @@ impl Compiler {
             self.check_effects(&effects, line, name)?;
             self.args_against(name, &params, args, line)?;
             self.emit(Op::Call(idx, args.len() as u16), line);
+            self.cx().replay.edges.push((idx, line));
             return Ok(ret);
         }
         if let Some(sig) = self.externs.get(name) {
             let (idx, params, ret, effect) = (sig.idx, sig.params.clone(), sig.ret.clone(), sig.effect.clone());
-            self.check_effects(&[effect], line, name)?;
+            self.check_effects(std::slice::from_ref(&effect), line, name)?;
             self.args_against(name, &params, args, line)?;
             self.emit(Op::Extern(idx, args.len() as u16), line);
+            // Reading a secret is free of side effects and its opaque value
+            // cannot steer control flow: safe to repeat on resume.
+            if !effect.starts_with("secret.") {
+                self.hazard(line, &format!("call of `{name}`"), "it would run again");
+            }
             return Ok(ret);
         }
         self.builtin(name, args, line)
@@ -1607,6 +1704,12 @@ impl Compiler {
         let params: Vec<Ty> = params.iter().map(inst).collect();
         let ret = inst(&ret);
         self.args_against(name, &params, args, line)?;
+        match b {
+            Builtin::NowMs => self.hazard(line, "`now_ms()`", "it returns a different value"),
+            Builtin::Sleep => self.hazard(line, "`sleep`", "it would wait again"),
+            Builtin::AwaitAny => self.hazard(line, "`await_any`", "the task that finishes first depends on timing, so a resume can take another branch"),
+            _ => {}
+        }
         self.emit(Op::Builtin(b, args.len() as u16), line);
         Ok(ret)
     }

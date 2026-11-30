@@ -397,6 +397,61 @@ fn a_v1_host_is_refused_for_durable_runs() {
 }
 
 #[test]
+fn replay_safety_rejects_nondeterminism_outside_checkpoints() {
+    let head = "module t
+extern tool deploy(x: Str) -> Result<Str, Str>
+extern tool probe(x: Str) -> Str readonly
+";
+    let cases = [
+        ("workflow w() -> Result<Str, Str> requires tool.deploy {\n    let a = checkpoint \"a\" { deploy(\"x\") }?\n    deploy(a)\n}", "call of `deploy` in durable `w` is not replay-safe: it would run again on resume"),
+        ("workflow w() -> Int requires tool.deploy {\n    let t = now_ms()\n    let _ = checkpoint \"a\" { deploy(\"x\") }\n    t\n}", "`now_ms()` in durable `w` is not replay-safe"),
+        ("workflow w() requires tool.deploy {\n    sleep(10ms)\n    let _ = checkpoint \"a\" { deploy(\"x\") }\n}", "`sleep` in durable `w` is not replay-safe"),
+        ("workflow w() -> Str requires tool.deploy {\n    let _ = checkpoint \"a\" { deploy(\"x\") }\n    race { \"a\", \"b\" }\n}", "`race` in durable `w` is not replay-safe"),
+        ("workflow w() requires tool.deploy {\n    let _ = timeout(1s) { checkpoint \"a\" { deploy(\"x\") } }\n}", "`timeout` in durable `w` is not replay-safe"),
+        ("workflow w() -> Str requires tool.probe, tool.deploy {\n    let p = probe(\"x\")\n    let _ = checkpoint \"a\" { deploy(p) }\n    p\n}", "call of `probe` in durable `w`"),
+        ("task helper() -> Int { now_ms() }\nworkflow w() -> Int requires tool.deploy {\n    let _ = checkpoint \"a\" { deploy(\"x\") }\n    helper()\n}", "`now_ms()` in `helper` is not replay-safe: durable `w` calls it outside a checkpoint"),
+        ("workflow w() -> Int requires tool.deploy {\n    let (a, b) = parallel { checkpoint \"a\" { 1 }, now_ms() }\n    a + b\n}", "`now_ms()` in durable `w` is not replay-safe"),
+        ("workflow w() -> Result<Str, Str> requires tool.deploy {\n    checkpoint \"outer\" {\n        let x = deploy(\"pre\")\n        let _ = checkpoint \"inner\" { deploy(\"y\") }\n        x\n    }\n}", "call of `deploy` in durable `w` is not replay-safe"),
+    ];
+    for (body, want) in cases {
+        let got = compile_err(&format!("{head}{body}\n"));
+        assert!(got.contains(want), "want: {want}\ngot:  {got}\n--\n{body}");
+    }
+}
+
+#[test]
+fn replay_safety_accepts_journaled_code() {
+    let src = "module t
+extern tool deploy(x: Str) -> Result<Str, Str>
+
+task push(x: Str) -> Result<Str, Str> requires tool.deploy {
+    let t0 = now_ms()
+    let r = deploy(x)
+    sleep(1ms)
+    if now_ms() < t0 { Err(\"clock\") } else { r }
+}
+
+workflow w(xs: List<Str>) -> Result<Int, Str> requires tool.deploy {
+    let mut n = 0
+    for x in xs {
+        let _ = checkpoint \"push\" { push(x) }?
+        n = n + 1
+    }
+    let _ = checkpoint \"final\" { retry(3, backoff: 1ms) { deploy(\"done\") } }?
+    Ok(n)
+}
+
+workflow plain() -> Int { now_ms() }
+";
+    let p = compile(src);
+    let mut vm = Vm::new(&p, mock(&[("deploy", MockTool { echo: true, ..Default::default() })]), grants(&["tool.deploy"]));
+    vm.set_journal("ok", Box::new(InMemoryJournalStore::new())).unwrap();
+    let xs = Value::List(vec![s("a"), s("b")].into());
+    assert_eq!(vm.run("w", vec![xs]).unwrap(), ok(Value::Int(2)));
+    assert_eq!(vm.stats.journaled, 3);
+}
+
+#[test]
 fn checkpoint_rules() {
     let head = "module t\nextern tool t() -> Int\n";
     for (body, want) in [

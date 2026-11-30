@@ -1,0 +1,7 @@
+// expect-error: `now_ms()` in durable `w` is not replay-safe: it returns a different value on resume
+module t
+extern tool step(t: Int) -> Int
+workflow w() -> Int requires tool.step {
+    let started = now_ms()
+    checkpoint "step" { step(started) }
+}

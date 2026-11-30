@@ -1,0 +1,8 @@
+// expect-error: call of `deploy` in durable `ship` is not replay-safe: it would run again on resume
+module t
+extern tool build(r: Str) -> Result<Str, Str>
+extern tool deploy(a: Str) -> Result<Str, Str>
+workflow ship(r: Str) -> Result<Str, Str> requires tool.build, tool.deploy {
+    let a = checkpoint "build" { build(r) }?
+    deploy(a)
+}
