@@ -130,6 +130,8 @@ Without `--policy` nothing is granted and a run with effects is refused.
 - `docs/decisions/`, `docs/rfcs/` — design decisions (German)
 - [ROADMAP.md](ROADMAP.md) — planned releases
 - [CHANGELOG.md](CHANGELOG.md) — shipped changes
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules and test commands
+- Project page: [zerolog.ch/zal](https://zerolog.ch/zal)
 
 ## License
 
@@ -144,3 +146,14 @@ ZAL is source-available under the [Business Source License 1.1](LICENSE).
 - **Becomes open source:** each version converts to the Apache License 2.0 four
   years after its release: 0.1.0 was released on 2026-11-07 and converts on
   2030-11-07.
+
+## Related ZeroLog Projects
+
+More public repositories from [ZerologCH](https://github.com/ZerologCH) and free tools at [zerolog.ch/public-good](https://zerolog.ch/public-good):
+
+- [zerolog-migrate](https://github.com/ZerologCH/zerolog-migrate) (MIT) - Offline WebAssembly VMware ESXi-to-Proxmox VE migration planner and local Rust runner.
+- [monitoring-converter](https://github.com/ZerologCH/monitoring-converter) (MIT) - Local-first Rust/WASM monitoring and alerting converter across 11 platforms.
+- [proxy-converter](https://github.com/ZerologCH/proxy-converter) (MIT) - Local-first Rust/WASM reverse proxy and Kubernetes Ingress/Gateway API converter across 12 platforms.
+- [pipeline-converter](https://github.com/ZerologCH/pipeline-converter) (MIT) - Local-first Rust/WASM CI/CD pipeline converter across 12 platforms.
+- [policy-converter](https://github.com/ZerologCH/policy-converter) (MIT) - Local-first Rust/WASM Windows GPO to Intune and PowerShell DSC converter.
+- [native-music-player](https://github.com/ZerologCH/native-music-player) (MIT) - Native Rust music player for Windows, Linux, and Android 16 without Electron.
