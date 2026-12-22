@@ -190,8 +190,12 @@ pub struct Vm<'p, H: Host, B: Broker> {
     timers: BinaryHeap<Reverse<(Instant, u32, u64)>>,
     pub host: H,
     pub broker: B,
-    calls: host::FxMap<u64, u32>,
+    /// Calls in flight: the waiting fiber and the extern called.
+    calls: host::FxMap<u64, (u32, u32)>,
     next_call: u64,
+    /// `stats.host_calls` when this run started: the stats add up over runs,
+    /// `max_tool_calls` counts one run.
+    calls_before: u64,
     inflight: u32,
     deferred: VecDeque<(u32, u32, Vec<Value>)>,
     budget: Budget,
@@ -321,6 +325,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             broker,
             calls: Default::default(),
             next_call: 1,
+            calls_before: 0,
             inflight: 0,
             deferred: VecDeque::new(),
             budget: Budget::default(),
@@ -528,32 +533,29 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             table.clear();
         }
         self.fninfo = self.prog.functions.iter().zip(&self.max_stack).map(|(f, m)| [f.locals as u32, m + 1]).collect();
-        // Slot tags only for a program the checker sealed in this process.
-        let sealed = self.prog.functions.first().is_some_and(|f| f.slot_seal != 0 && f.slot_seal == zal_ir::tag_seal(self.prog));
-        self.drop_slots = if sealed {
-            self.prog
-                .functions
-                .iter()
-                .map(|f| {
-                    (0..f.locals)
-                        .filter(|&l| {
-                            let t = f.slot_tags.get(l as usize).copied().unwrap_or(0xFFFF);
-                            // Plain static tags (Unit, Int, Bool, Dur, Task) never own anything;
-                            // a slot not yet stored holds Unit.
-                            !matches!(t & 0xFF, 0 | 1 | 2 | 4 | 10)
-                        })
-                        .collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Returns look at every local's tag; the checker's static slot tags are
+        // not trusted (a wrong one would leak the value).
+        self.drop_slots = Vec::new();
         self.native = table;
     }
 
     /// Host-imposed wall-clock limit for every run (traps like a budget timeout).
     pub fn set_time_limit(&mut self, d: Duration) {
         self.time_limit = Some(d);
+    }
+
+    /// Forget what an earlier run left behind. A run that trapped can still
+    /// have calls in flight, calls waiting for a slot and timers; fiber ids are
+    /// reused, so none of them may reach a fiber of the next run.
+    fn reset_run(&mut self) {
+        for id in std::mem::take(&mut self.calls).into_keys() {
+            self.host.cancel(id);
+        }
+        self.inflight = 0;
+        self.deferred.clear();
+        self.ready.clear();
+        self.timers.clear();
+        self.calls_before = self.stats.host_calls;
     }
 
     /// Run `entry` to completion. The broker must grant every effect the entry
@@ -567,6 +569,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         };
         if f.params.len() != args.len() {
             return trap(format!("`{entry}` takes {} argument(s), got {}", f.params.len(), args.len()));
+        }
+        if let Some((_, (name, ty))) = args.iter().zip(&f.params).find(|(v, (_, ty))| !value::conforms(v, ty, self.prog)) {
+            return trap(format!("argument `{name}` of `{entry}` does not have the declared type `{ty}`"));
         }
         for e in &f.effects {
             if e.ends_with(".*") {
@@ -598,6 +603,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 self.budget.timeout_ms = Some(l.as_millis() as i64);
             }
         }
+        // First: the host must see the old run's cancels before the new run starts.
+        self.reset_run();
         self.begin_durable(entry, &args, fidx)?;
         self.nfib = 0;
         let root = self.new_fiber(fidx, args);
@@ -677,9 +684,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     #[cfg_attr(feature = "profiling", inline(never))]
     fn complete(&mut self, done: Vec<(u64, Result<Value, String>)>) -> Result<(), RunError> {
         for (id, r) in done {
-            let Some(fid) = self.calls.remove(&id) else { continue };
+            let Some((fid, ext)) = self.calls.remove(&id) else { continue };
             self.inflight -= 1;
             let v = r.map_err(|m| RunError { msg: format!("host failure: {m}"), trace: vec![] })?;
+            self.check_host_value(ext, &v)?;
             let stop = self.account_usage(fid, id)?;
             let f = &mut self.fibers[fid as usize];
             if f.state == State::Waiting && f.wait == Wait::Host(id) {
@@ -696,6 +704,16 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             self.start_deferred()?;
         }
         Ok(())
+    }
+
+    /// A host's answer has the declared type, or the run traps. The message
+    /// names types only: the value may be a secret.
+    fn check_host_value(&self, ext: u32, v: &Value) -> Result<(), RunError> {
+        let e = &self.prog.externs[ext as usize];
+        if value::conforms(v, &e.ret, self.prog) {
+            return Ok(());
+        }
+        trap(format!("host failure in `{}`: the returned value does not have the declared type `{}`", e.name, e.ret))
     }
 
     fn fire_timers(&mut self) {
@@ -881,7 +899,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         let ext = &self.prog.externs[ext_idx as usize];
         self.stats.host_calls += 1;
         if let Some(max) = self.budget.max_tool_calls {
-            if self.stats.host_calls > max {
+            if self.stats.host_calls - self.calls_before > max {
                 return trap(format!("budget exceeded: more than {max} tool calls"));
             }
         }
@@ -904,6 +922,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         };
         match reply {
             Reply::Done(Ok(v)) => {
+                self.check_host_value(ext_idx, &v)?;
                 if self.account_usage(fid, id)? {
                     self.stop_fiber(fid);
                     return Ok(None);
@@ -912,7 +931,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             Reply::Done(Err(m)) => trap(format!("host failure in `{}`: {m}", ext.name)),
             Reply::Pending => {
-                self.calls.insert(id, fid);
+                self.calls.insert(id, (fid, ext_idx));
                 self.inflight += 1;
                 self.stats.max_inflight = self.stats.max_inflight.max(self.inflight);
                 let f = &mut self.fibers[fid as usize];
@@ -1064,6 +1083,14 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     /// calls and returns go straight from body to body.
     #[allow(unsafe_code)]
     fn exec_mixed(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops: &mut u64, slice_out: &mut u32) -> Result<Step, RunError> {
+        // Machine code re-enters the VM through these raw pointers while the
+        // dispatcher is still on the call stack. The dispatcher therefore
+        // works through the same pointers and holds no reference across a
+        // body: a live `&mut` would promise the compiler that the body cannot
+        // move the stack buffer, which it does when it grows.
+        let this: *mut Self = self;
+        let stack: *mut Vec<Value> = stack;
+        let frames: *mut Vec<Frame> = frames;
         let mut sess = rt::Session {
             op: Self::op_entry,
             tick: Self::tick_entry,
@@ -1073,17 +1100,18 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             fninfo: self.fninfo.as_ptr(),
             drop_slots: if self.drop_slots.is_empty() { std::ptr::null() } else { self.drop_slots.as_ptr() },
             native: self.native.as_ptr(),
-            vm: &mut *self as *mut Self as *mut std::ffi::c_void,
+            vm: this as *mut std::ffi::c_void,
             fid,
             profiling: self.profile.is_some(),
-            stack: &mut *stack as *mut Vec<Value>,
-            frames: &mut *frames as *mut Vec<Frame>,
+            stack,
+            frames,
             ops: 0,
             err: None,
             done: None,
         };
+        let sess: *mut rt::Session = &mut sess;
         let mut ctx = ZalCtx {
-            vm: &mut sess as *mut rt::Session as *mut std::ffi::c_void,
+            vm: sess as *mut std::ffi::c_void,
             stack: std::ptr::null_mut(),
             sp: 0,
             base: 0,
@@ -1092,54 +1120,68 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             // One preemption counter for the whole turn, as in the interpreter.
             slice: 0,
         };
-        // SAFETY: while machine code runs, `self`, `stack` and `frames` are
-        // only reached through `sess`; the dispatcher touches them again only
-        // after the body returned.
-        let r = unsafe { self.exec_mixed_inner(&mut sess, &mut ctx, stack, frames) };
-        *ops += sess.ops;
-        *slice_out = ctx.slice;
-        r
+        let ctx: *mut ZalCtx = &mut ctx;
+        // SAFETY: all five pointers are valid for the whole call, and `self`,
+        // `stack`, `frames` and the session are reached only through them
+        // until it returns.
+        unsafe {
+            let r = Self::exec_mixed_inner(this, sess, ctx, stack, frames);
+            *ops += (*sess).ops;
+            *slice_out = (*ctx).slice;
+            r
+        }
     }
 
+    /// # Safety
+    /// The pointers must be valid and, apart from the copies machine code
+    /// reaches through `ctx`, the only way to their targets. References made
+    /// here end before the next `body` call.
     #[allow(unsafe_code)]
-    unsafe fn exec_mixed_inner(&mut self, sess: &mut rt::Session, ctx: &mut ZalCtx, stack: &mut Vec<Value>, frames: &mut Vec<Frame>) -> Result<Step, RunError> {
-        let fid = sess.fid;
+    unsafe fn exec_mixed_inner(this: *mut Self, sess: *mut rt::Session, ctx: *mut ZalCtx, stack: *mut Vec<Value>, frames: *mut Vec<Frame>) -> Result<Step, RunError> {
+        let fid = (*sess).fid;
+        // The function table does not change during a run.
+        let native: *const Option<NativeFn> = (*sess).native;
         loop {
-            let fr = frames.last().unwrap();
-            let fi = fr.func;
-            let Some(mut body) = self.native[fi as usize] else {
-                match self.exec_loop::<MODE_MIXED>(fid, stack, frames, &mut sess.ops, &mut ctx.slice)? {
+            let (fi, base, pc) = {
+                let fr = (&*frames).last().unwrap();
+                (fr.func, fr.base, fr.pc)
+            };
+            let Some(mut body) = *native.add(fi as usize) else {
+                match (*this).exec_loop::<MODE_MIXED>(fid, &mut *stack, &mut *frames, &mut (*sess).ops, &mut (*ctx).slice)? {
                     Step::Op(_) => continue,
                     s => return Ok(s),
                 }
             };
-            ctx.stack = stack.as_mut_ptr();
-            ctx.sp = stack.len() as u64;
-            ctx.base = fr.base as u64;
-            ctx.pc = fr.pc as u32;
-            ctx.func = fi;
+            (*ctx).stack = (*stack).as_mut_ptr();
+            (*ctx).sp = (*stack).len() as u64;
+            (*ctx).base = base as u64;
+            (*ctx).pc = pc as u32;
+            (*ctx).func = fi;
             // Hot native->native path: after CALL/RET the runtime left ctx
             // pointing at the new top frame.
             let code = loop {
-                let code = body(ctx, ctx.pc);
+                let code = body(ctx, (*ctx).pc);
                 if code == ZAL_EXIT_CALL || code == ZAL_EXIT_RET {
-                    if let Some(b) = *self.native.get_unchecked(ctx.func as usize) {
+                    if let Some(b) = *native.add((*ctx).func as usize) {
                         body = b;
                         continue;
                     }
                 }
                 break code;
             };
-            debug_assert!(ctx.sp as usize <= stack.capacity());
-            stack.set_len(ctx.sp as usize);
+            debug_assert!((*ctx).sp as usize <= (*stack).capacity());
+            (*stack).set_len((*ctx).sp as usize);
             match code {
                 ZAL_EXIT_CALL | ZAL_EXIT_RET => {}
                 ZAL_EXIT_SUSPEND => return Ok(Step::Suspend),
                 ZAL_EXIT_TRAP => {
-                    return Err(sess.err.take().unwrap_or_else(|| RunError { msg: "internal: native code trapped without a recorded error".into(), trace: vec![] }));
+                    return Err((*sess).err.take().unwrap_or_else(|| RunError { msg: "internal: native code trapped without a recorded error".into(), trace: vec![] }));
                 }
-                ZAL_EXIT_DONE => return Ok(Step::Finished(sess.done.take().unwrap_or(Value::Unit))),
-                c => return trap(format!("internal: native code of `{}` returned exit code {c}", self.prog.functions[ctx.func as usize].name)),
+                ZAL_EXIT_DONE => return Ok(Step::Finished((*sess).done.take().unwrap_or(Value::Unit))),
+                c => {
+                    let prog = (*this).prog;
+                    return trap(format!("internal: native code of `{}` returned exit code {c}", prog.functions[(*ctx).func as usize].name));
+                }
             }
         }
     }

@@ -43,9 +43,11 @@ pub(crate) struct Session {
     pub done: Option<Value>,
 }
 
+/// A raw pointer, not a reference: runtime functions call each other with the
+/// same `ctx`, and overlapping `&mut Session` would be undefined behaviour.
 #[inline(always)]
-pub(crate) unsafe fn session<'a>(ctx: *mut ZalCtx) -> &'a mut Session {
-    &mut *((*ctx).vm as *mut Session)
+pub(crate) unsafe fn session(ctx: *mut ZalCtx) -> *mut Session {
+    (*ctx).vm as *mut Session
 }
 
 /// Point `ctx` at the current stack buffer and top frame after the runtime ran.
@@ -70,8 +72,8 @@ const SLOW: u32 = u32::MAX;
 #[inline]
 pub(crate) unsafe fn op(ctx: *mut ZalCtx, pc: u32) -> u32 {
     let s = session(ctx);
-    if !s.profiling {
-        let prog = &*s.prog;
+    if !(*s).profiling {
+        let prog = &*(*s).prog;
         let func = prog.functions.get_unchecked((*ctx).func as usize);
         debug_assert!((pc as usize) < func.code.len());
         let op = *func.code.get_unchecked(pc as usize);
@@ -86,7 +88,7 @@ pub(crate) unsafe fn op(ctx: *mut ZalCtx, pc: u32) -> u32 {
             return r;
         }
     }
-    (s.op)(ctx, pc)
+    ((*s).op)(ctx, pc)
 }
 
 /// Clone with the plain tags copied inline (the derived clone is out of line).
@@ -179,7 +181,7 @@ unsafe fn lean_op(ctx: *mut ZalCtx, pc: u32, op: Op) -> u32 {
     }
 
     match op {
-        Op::Const(i) => push(c, clone_fast(s.consts.add(i as usize))),
+        Op::Const(i) => push(c, clone_fast((*s).consts.add(i as usize))),
         Op::Unit => push(c, Value::Unit),
         Op::LoadLocal(a) => push(c, clone_fast(local(c, a))),
         Op::TakeLocal(a) => {
@@ -547,13 +549,13 @@ unsafe fn zal_rt_for_next_peek(slot3: *const Value) -> u32 {
 #[inline]
 pub(crate) unsafe fn call(ctx: *mut ZalCtx, pc: u32, callee: u32, argc: u32) -> u32 {
     let s = session(ctx);
-    let frames = &mut *s.frames;
+    let frames = &mut *(*s).frames;
     let c = &mut *ctx;
-    let [locals, need] = *s.fninfo.add(callee as usize);
+    let [locals, need] = *(*s).fninfo.add(callee as usize);
     let sp = c.sp as usize;
     let nb = sp - argc as usize;
     let want = nb + (locals as usize).max(argc as usize);
-    let stack = &mut *s.stack;
+    let stack = &mut *(*s).stack;
     // Room for the callee's locals and its verified operand depth.
     if stack.capacity() < want + need as usize {
         grow(c, stack, sp, want + need as usize);
@@ -599,15 +601,15 @@ fn grow_frames(frames: &mut Vec<Frame>) {
 unsafe fn call_slow(ctx: *mut ZalCtx, n: usize) -> u32 {
     let s = session(ctx);
     if (*ctx).slice >= ZAL_SLICE {
-        let r = (s.tick)(ctx, 0);
+        let r = ((*s).tick)(ctx, 0);
         if r != 0 {
             return r;
         }
     }
     if n >= 10_000 {
-        let stack = &mut *s.stack;
+        let stack = &mut *(*s).stack;
         stack.set_len((*ctx).sp as usize);
-        s.err = Some(RunError { msg: "call depth limit exceeded (10000 frames)".into(), trace: vec![] });
+        (*s).err = Some(RunError { msg: "call depth limit exceeded (10000 frames)".into(), trace: vec![] });
         return ZAL_EXIT_TRAP;
     }
     ZAL_EXIT_CALL
@@ -617,17 +619,17 @@ unsafe fn call_slow(ctx: *mut ZalCtx, n: usize) -> u32 {
 #[inline]
 pub(crate) unsafe fn ret(ctx: *mut ZalCtx) -> u32 {
     let s = session(ctx);
-    let frames = &mut *s.frames;
+    let frames = &mut *(*s).frames;
     let c = &mut *ctx;
     let (sp, base) = (c.sp as usize, c.base as usize);
     let v = c.stack.add(sp - 1).read();
     // Drop the frame's locals and temporaries (what `truncate(base)` does).
     // With trusted slot tags, statically plain locals are skipped.
     let mut from = base;
-    if !s.drop_slots.is_null() {
-        let locals = (*s.fninfo.add(c.func as usize))[0] as usize;
+    if !(*s).drop_slots.is_null() {
+        let locals = (*(*s).fninfo.add(c.func as usize))[0] as usize;
         let end = (base + locals).min(sp - 1);
-        for &l in (*s.drop_slots.add(c.func as usize)).iter() {
+        for &l in (*(*s).drop_slots.add(c.func as usize)).iter() {
             let k = base + l as usize;
             if k < end {
                 let p = c.stack.add(k);
@@ -668,7 +670,7 @@ unsafe fn drop_slot(p: *mut Value) {
 #[inline(never)]
 unsafe fn ret_done(ctx: *mut ZalCtx, v: Value) -> u32 {
     let s = session(ctx);
-    s.done = Some(v);
+    (*s).done = Some(v);
     (*ctx).sp = (*ctx).base;
     ZAL_EXIT_DONE
 }
@@ -676,8 +678,8 @@ unsafe fn ret_done(ctx: *mut ZalCtx, v: Value) -> u32 {
 /// `zal_rt_trap`: record an arithmetic trap of the op at `pc`.
 pub(crate) unsafe fn trap(ctx: *mut ZalCtx, pc: u32, code: u32) -> u32 {
     let s = session(ctx);
-    let stack = &mut *s.stack;
-    let frames = &mut *s.frames;
+    let stack = &mut *(*s).stack;
+    let frames = &mut *(*s).frames;
     stack.set_len((*ctx).sp as usize);
     // As the interpreter's `fail!`: the frame pc is one past the failing op.
     frames.last_mut().unwrap().pc = pc as usize + 1;
@@ -689,7 +691,7 @@ pub(crate) unsafe fn trap(ctx: *mut ZalCtx, pc: u32, code: u32) -> u32 {
         ZAL_TRAP_MOD => "integer % overflow or division by zero".to_string(),
         c => format!("internal: unknown trap code {c}"),
     };
-    s.err = Some(RunError { msg, trace: vec![] });
+    (*s).err = Some(RunError { msg, trace: vec![] });
     ZAL_EXIT_TRAP
 }
 
@@ -705,7 +707,7 @@ pub(crate) unsafe fn tick(ctx: *mut ZalCtx, pc: u32) -> u32 {
         }
     }
     let s = session(ctx);
-    (s.tick)(ctx, pc)
+    ((*s).tick)(ctx, pc)
 }
 
 /// `zal_rt_builtin`: non-blocking builtins with the interpreter's results;

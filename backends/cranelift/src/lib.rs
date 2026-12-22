@@ -64,11 +64,6 @@ fn compile_all<M: Module>(m: &mut M, prog: &Program, jit: Option<&[zal_vm::nativ
         sig.params.push(cranelift_codegen::ir::AbiParam::new(ptr));
         sig.params.push(cranelift_codegen::ir::AbiParam::new(ptr));
         imports.list_one = Some(m.declare_function("zal_rt_list_one", Linkage::Import, &sig).map_err(|e| e.to_string())?);
-        // Slot tags are trusted only for a program the checker sealed in
-        // this process and nobody changed since.
-        if prog.functions.first().is_some_and(|f| f.slot_seal != 0) {
-            imports.seal = zal_ir::tag_seal(prog);
-        }
     }
     let sig = codegen::body_signature(m);
     let mut ids = Vec::with_capacity(prog.functions.len());
@@ -151,10 +146,6 @@ impl Drop for JitCode {
         }
     }
 }
-
-// SAFETY: the module is only touched in `drop`; the code itself is immutable.
-#[allow(unsafe_code)]
-unsafe impl Send for JitCode {}
 
 /// Compile `prog` into executable memory, linked against the `zal-vm` runtime.
 pub fn jit(prog: &Program) -> Result<JitCode, String> {

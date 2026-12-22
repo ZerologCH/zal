@@ -160,8 +160,11 @@ task f() -> Int requires tool.fast, tool.slow { race { slow(1), fast(2) } }
     let mut h = MockHost::default();
     h.tools.insert("fast".into(), MockTool { echo: true, ..tool(10) });
     h.tools.insert("slow".into(), MockTool { echo: true, ..tool(500) });
+    // The time of the run, without compiling (the JIT compiles in `Vm::new`).
+    let p = compile(src);
+    let mut vm = Vm::new(&p, h, PolicyBroker::new(vec!["tool.*".into()]));
     let t0 = Instant::now();
-    assert_eq!(int(&run(src, "f", vec![], h, &["tool.fast", "tool.slow"]).unwrap()), 2);
+    assert_eq!(int(&vm.run("f", vec![]).unwrap()), 2);
     assert!(t0.elapsed() < Duration::from_millis(300), "loser was not cancelled");
 }
 
@@ -266,8 +269,10 @@ workflow w() -> Int requires tool.slow budget { timeout: 30ms } { slow(1) }
 "#;
     let mut h = MockHost::default();
     h.tools.insert("slow".into(), tool(500));
+    let p = compile(src);
+    let mut vm = Vm::new(&p, h, PolicyBroker::new(vec!["tool.*".into()]));
     let t0 = Instant::now();
-    let e = run(src, "w", vec![], h, &["tool.slow"]).unwrap_err();
+    let e = vm.run("w", vec![]).unwrap_err().msg;
     assert!(e.contains("budget exceeded: timeout"), "{e}");
     assert!(t0.elapsed() < Duration::from_millis(300));
 }
@@ -652,6 +657,99 @@ fn fuzz_ir_verifier_guards_unchecked_execution() {
 }
 
 #[test]
+fn verifier_bounds_the_operand_depth() {
+    let pushes = |n: u32| {
+        let mut p = compile("module t\nfn f() -> Int { 1 }");
+        let f = &mut p.functions[0];
+        f.code = vec![zal_ir::Op::Unit; n as usize];
+        f.code.push(zal_ir::Op::Ret);
+        f.lines = vec![1; f.code.len()];
+        p.verify()
+    };
+    assert!(pushes(zal_ir::MAX_OPERAND_DEPTH).is_ok());
+    let e = pushes(zal_ir::MAX_OPERAND_DEPTH + 1).unwrap_err();
+    assert!(e.contains("operand stack deeper than"), "{e}");
+}
+
+#[test]
+fn a_trapped_run_leaves_nothing_for_the_next_one() {
+    // `slow` traps on its timeout with one call in flight and two waiting for
+    // the only slot; `quick` reuses the VM and its fiber ids.
+    let src = r#"
+module t
+extern tool slow(n: Int) -> Int
+extern tool quick(n: Int) -> Int
+workflow bad() -> Int requires tool.slow budget { max_parallel: 1, timeout: 20ms } {
+    let (a, b, c) = parallel { slow(1), slow(2), slow(3) }
+    a + b + c
+}
+workflow good() -> Int requires tool.quick budget { max_parallel: 1 } {
+    let (a, b, c) = parallel { quick(10), quick(20), quick(30) }
+    a + b + c
+}
+"#;
+    let p = compile(src);
+    let mut h = MockHost::default();
+    h.record = true;
+    h.tools.insert("slow".into(), MockTool { echo: true, latency: Duration::from_millis(200), ..Default::default() });
+    h.tools.insert("quick".into(), MockTool { echo: true, latency: Duration::from_millis(1), ..Default::default() });
+    let mut vm = Vm::new(&p, h, PolicyBroker::new(vec!["tool.*".into()]));
+    for _ in 0..2 {
+        assert!(vm.run("bad", vec![]).is_err());
+        let before = vm.host.log.len();
+        assert_eq!(vm.run("good", vec![]).unwrap(), Value::Int(60));
+        let log = &vm.host.log[before..];
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert!(log.iter().all(|l| l.contains("quick")), "{log:?}");
+    }
+}
+
+/// A `MockHost` that records which calls were cancelled.
+struct CancelLog(MockHost, Vec<u64>);
+
+impl Host for CancelLog {
+    fn call(&mut self, id: u64, ext: &zal_ir::Extern, args: Vec<Value>, prog: &zal_ir::Program) -> Reply {
+        self.0.call(id, ext, args, prog)
+    }
+    fn poll(&mut self, until: Option<Instant>, prog: &zal_ir::Program) -> Vec<(u64, Result<Value, String>)> {
+        self.0.poll(until, prog)
+    }
+    fn cancel(&mut self, id: u64) {
+        self.1.push(id);
+        self.0.cancel(id);
+    }
+}
+
+#[test]
+fn the_next_run_cancels_old_calls_and_counts_its_own() {
+    // `bad` traps with a call and a timer pending. The next run cancels the
+    // call, is not woken by the timer and has its full tool-call budget.
+    let src = r#"
+module t
+extern tool hang(n: Int) -> Int
+extern tool slow(n: Int) -> Int
+workflow bad() -> Int requires tool.hang budget { max_tool_calls: 2 } {
+    let (a, b, c) = parallel { hang(1), { sleep(5ms) 1 }, { sleep(1ms) 1 / (len("") * 1) } }
+    a + b + c
+}
+workflow good() -> Int requires tool.slow budget { max_tool_calls: 2 } {
+    slow(20) + slow(22)
+}
+"#;
+    let p = compile(src);
+    let mut h = MockHost::default();
+    // Never answers within the test, however loaded the machine is.
+    h.tools.insert("hang".into(), MockTool { echo: true, ..tool(600_000) });
+    h.tools.insert("slow".into(), MockTool { echo: true, ..tool(15) });
+    let mut vm = Vm::new(&p, CancelLog(h, vec![]), PolicyBroker::new(vec!["tool.*".into()]));
+    for round in 1..=3 {
+        assert!(vm.run("bad", vec![]).is_err());
+        assert_eq!(int(&vm.run("good", vec![]).unwrap()), 42);
+        assert_eq!(vm.host.1.len(), round, "one cancelled call per trapped run");
+    }
+}
+
+#[test]
 fn crafted_ir_cannot_rebind_an_extern_to_another_effect() {
     // An IR file that calls `deploy` but labels it with the granted `tool.read`
     // effect must be refused before anything runs.
@@ -713,22 +811,70 @@ fn verifier_checks_builtin_arity() {
     assert!(e.contains("expects 1"), "{e}");
 }
 
+/// Run `f` with a value of another shape than its body was compiled for. The
+/// argument check refuses a plain mismatch, so the IR's parameter type is
+/// changed too, as a crafted file could: the body's own checks must hold.
+fn run_retyped(src: &str, ty: zal_ir::Ty, arg: Value) -> String {
+    let mut p = compile(src);
+    let e = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![])).run("f", vec![arg.clone()]).unwrap_err().msg;
+    assert!(e.contains("does not have the declared type"), "{e}");
+    p.functions.iter_mut().find(|f| f.name == "f").unwrap().params[0].1 = ty;
+    let e = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![])).run("f", vec![arg]).unwrap_err().msg;
+    e
+}
+
 #[test]
 fn split_of_a_wrong_sized_tuple_traps() {
-    // Host-supplied arguments are not type-checked; a short tuple must trap,
-    // not underrun the unchecked stack.
+    // A short tuple must trap, not underrun the unchecked stack.
     let src = "module t\nfn f(t: (Int, Int, Int)) -> Int { let (a, b, c) = t\n a + b + c }";
-    for xs in [vec![Value::Int(1), Value::Int(2)], vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]] {
-        let e = run(src, "f", vec![Value::Tuple(std::rc::Rc::from(xs))], MockHost::default(), &[]).unwrap_err();
+    for n in [2, 4] {
+        let xs: Vec<Value> = (1..=n).map(Value::Int).collect();
+        let e = run_retyped(src, zal_ir::Ty::Tuple(vec![zal_ir::Ty::Int; n as usize]), Value::Tuple(std::rc::Rc::from(xs)));
         assert!(e.contains("split of"), "{e}");
     }
     assert_eq!(int(&run(src, "f", vec![Value::Tuple(std::rc::Rc::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]))], MockHost::default(), &[]).unwrap()), 6);
 }
 
 #[test]
+fn code_that_returns_does_not_loosen_a_type() {
+    let bad = [
+        // The branch that returns must not make the payload fit any type.
+        "fn f(c: Bool) -> Int { let o = if c { Some({ return 1 }) } else { Some(2) }\n let s: Option<Str> = o\n 3 }",
+        "fn f(c: Bool) -> Int { let t = if c { (1, { return 1 }) } else { (1, 2) }\n let s: (Int, Str) = t\n 3 }",
+        "fn f(c: Bool) -> Int { let r = if c { Ok({ return 1 }) } else { Ok(2) }\n let s: Result<Str, Int> = r\n 3 }",
+    ];
+    for src in bad {
+        let e = format!("{:?}", zal_compiler::compile_source(&format!("module t\n{src}"), "t.zal").unwrap_err());
+        assert!(e.contains("expected"), "{src}: {e}");
+    }
+    // Ordinary early returns still compile and run.
+    let good = "module t\nfn f(o: Option<Int>) -> Int { let x = match o { Some(v) => v, None => return 0 }\n let p = (x, if x > 5 { return 9 } else { x + 1 })\n p.0 + p.1 }";
+    let some = |n| Value::Variant(1, Some(std::rc::Rc::new(Value::Int(n))));
+    for (arg, want) in [(some(3), 7), (some(6), 9), (Value::Variant(0, None), 0)] {
+        assert_eq!(int(&run(good, "f", vec![arg], MockHost::default(), &[]).unwrap()), want);
+    }
+}
+
+#[test]
+fn built_in_type_names_are_reserved() {
+    for decl in ["type Int = { a: Str }", "enum Str { A }", "struct List<T> { a: T }", "enum Option<T> { A(T) }", "type Never = { a: Int }"] {
+        let e = format!("{:?}", zal_compiler::compile_source(&format!("module t\n{decl}\nfn f() -> Unit {{ }}"), "t.zal").unwrap_err());
+        assert!(e.contains("is a built-in type"), "{decl}: {e}");
+    }
+}
+
+#[test]
+fn chained_duration_arithmetic_stays_a_duration() {
+    let src = "module t\nfn f(a: Dur, b: Dur, c: Dur) -> (Dur, Bool, Str) { (a + b - c, a + b - c == 4ms, str(a + b - c)) }";
+    let v = run(src, "f", vec![Value::Dur(5), Value::Dur(2), Value::Dur(3)], MockHost::default(), &[]).unwrap();
+    let want = Value::Tuple(std::rc::Rc::from(vec![Value::Dur(4), Value::Bool(true), zal_vm::value::str_val("4ms")]));
+    assert_eq!(v, want, "{v}");
+}
+
+#[test]
 fn field_index_out_of_range_traps() {
-    let src = "module t\ntype P = { a: Int, b: Int }\nfn f(p: P) -> Int { p.b }";
-    let e = run(src, "f", vec![Value::Record(std::rc::Rc::from(vec![Value::Int(1)]))], MockHost::default(), &[]).unwrap_err();
+    let src = "module t\ntype P = { a: Int, b: Int }\ntype Q = { a: Int }\nfn f(p: P) -> Int { p.b }";
+    let e = run_retyped(src, zal_ir::Ty::Record("Q".into()), Value::Record(std::rc::Rc::from(vec![Value::Int(1)])));
     assert!(e.contains("field index"), "{e}");
 }
 

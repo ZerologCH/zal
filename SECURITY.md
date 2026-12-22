@@ -65,21 +65,62 @@
 The language core and tooling forbid `unsafe` at the crate root.
 Crates that need it for machine code, an allocator or C FFI deny it at the
 crate root (`#![deny(unsafe_code)]`) and allow it only on the items listed
-here, each with a `SAFETY` comment at the site; the compiler enforces that no
-other code uses `unsafe`. Counted as `unsafe { }` blocks, `unsafe fn`,
-`unsafe impl` and `unsafe extern` in `src/` (tests excluded), as of 0.4.0-dev.
+here; the compiler enforces that no other code uses `unsafe`. The conditions
+are documented at the main entry points, not at every single site. Counted as
+`unsafe { }` blocks, `unsafe fn`, `unsafe impl` and `unsafe extern` in `src/`
+(tests excluded), as of 0.4.1.
 
 | Crate | Root attribute | Sites | Where and why |
 |---|---|---|---|
 | `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp`, `zal-prof` | `forbid` | 0 | — |
-| `zal-vm` | `deny` | 71 | `native.rs` (33) and `rt.rs` (22): the `extern "C"` runtime ABI that Cranelift code calls (raw context, operand stack pointer); `lib.rs` (10): unchecked operand-stack access in the interpreter loop after IR verification (`exec_loop`), moving values between fiber stacks (`spawn_from`, `take_top`) and the native dispatcher entry points (`exec_mixed*`, `op_entry`, `sched_op`, `tick_entry`); `alloc.rs` (5): the size-class `GlobalAlloc`; `value.rs` (1): moving stack values into one `Rc<[Value]>` |
-| `zal-backend-cranelift` | `deny` | 4 | calling JIT-compiled function pointers, freeing JIT memory, `Send` for the code handle, reading a JIT-owned constant at code generation |
-| `zal-backend-x64` (frozen at 0.1) | — | 10 | own W^X JIT memory (`mmap`/`mprotect`) and function pointers; unchanged since 0.1 |
+| `zal-vm` | `deny` | 72 | `native.rs` (34) and `rt.rs` (22): the `extern "C"` runtime ABI that Cranelift code calls (raw context, operand stack pointer); `lib.rs` (10): unchecked operand-stack access in the interpreter loop after IR verification (`exec_loop`), moving values between fiber stacks (`spawn_from`, `take_top`) and the native dispatcher entry points (`exec_mixed*`, `op_entry`, `sched_op`, `tick_entry`); `alloc.rs` (5): the size-class `GlobalAlloc`; `value.rs` (1): moving stack values into one `Rc<[Value]>` |
+| `zal-backend-cranelift` | `deny` | 3 | calling JIT-compiled function pointers, freeing JIT memory, reading a JIT-owned constant at code generation |
+| `zal-backend-x64` (frozen at 0.1) | — | 10 | own W^X JIT memory (`mmap`/`mprotect`) and function pointers; its `unsafe` is unchanged since 0.1 |
 | `zal-rt` (frozen reference backend) | `deny` | 8 | size-class `GlobalAlloc` (5), string concatenation into one uninitialised `Rc<str>` (2), the executor's no-op waker (1) |
 | `zal-aot` | `deny` | 2 | C `main` entry point of AOT executables and reading the linked IR/code table |
 
 The 0.4 features (generics, closures, nested and token/cost budgets) added no
 `unsafe`: generics and closures are compile-time transformations, budgets are
 safe code in `vm/src/budget.rs` and the scheduler.
+
+## Advisories
+
+### 2026-12-22: memory safety of the native backends (fixed in 0.4.1)
+
+**Affected:** 0.1.0 up to and including 0.4.0-dev, with a native backend:
+`--backend cranelift` or `--backend x64`, executables made with
+`zal build --backend ..`, and Rust hosts that call `Vm::set_native`.
+
+**What can happen:**
+
+1. A crafted `.zir.json` file can pass the IR verifier and make the runtime
+   reserve too little stack for native code, which may then write past the end
+   of a heap buffer. Running such a file from someone you do not trust could
+   crash the process or, at worst, run code.
+2. With the Cranelift JIT, a host answer or a run argument whose type differs
+   from the declared one was used without a check and could corrupt memory.
+   This concerns embedded hosts and mocks that return such values. Answers of a
+   JSON host process and arguments on the command line were always checked.
+3. With the Cranelift JIT, ZAL source could be accepted although its static
+   types did not match its values, because of gaps in the type checker and with
+   extremely large declarations. The JIT relied on those types and could corrupt
+   memory. This concerns source from someone you do not trust.
+
+We found these by reading the code. We have not executed them and know of no
+case where they were used.
+
+**Not affected by any of them:** the default backend `vm`.
+
+**What to do:** update to 0.4.1 and rebuild executables made with `zal build`.
+Until then, use the `vm` backend for source, IR files and hosts you do not
+trust. From 0.4.1 on, the JIT reads every value's tag at run time and does not
+depend on the type checker for memory safety. Some source is refused that
+compiled before, see CHANGELOG.md.
+
+0.4.1 also fixes undefined behaviour in the native dispatcher and in the layout
+probe of the native backends; we know of no program that turns it into a fault.
+The Cranelift code handle `JitCode` can no longer be sent to another thread.
+Hosts that keep one `Vm` for several runs should update too: after a trapped
+run, calls and timers of the old run could reach the next one.
 
 Report vulnerabilities to info@zerolog.ch.

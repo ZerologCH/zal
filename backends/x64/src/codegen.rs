@@ -153,8 +153,11 @@ impl<'a> Cg<'a> {
             Op::Pop | Op::StoreLocal(_) | Op::JumpIfFalse(_) | Op::JumpIfTrue(_) => pop(&mut self.win, 1),
             Op::IncLocal(_, _) | Op::Jump(_) => {}
             Op::Add | Op::Sub | Op::Mul => {
+                // Dur and Str operands take the generic path: the result is
+                // an Int only when both operands are known to be.
+                let ints = [0, 1].iter().all(|&k| self.kind(k) == Kind::Int);
                 pop(&mut self.win, 2);
-                self.win.push(Kind::Int);
+                self.win.push(if ints { Kind::Int } else { Kind::Unknown });
             }
             Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
                 pop(&mut self.win, 2);

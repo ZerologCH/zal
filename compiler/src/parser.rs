@@ -642,7 +642,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 match self.bump() {
                     Tok::Ident(f) => e = Expr { kind: ExprKind::Field(Box::new(e), f), line },
-                    Tok::Int(n) => e = Expr { kind: ExprKind::TupleIdx(Box::new(e), n as u16), line },
+                    Tok::Int(n) => match u16::try_from(n) {
+                        Ok(i) => e = Expr { kind: ExprKind::TupleIdx(Box::new(e), i), line },
+                        Err(_) => return self.err(format!("tuple index {n} is out of range")),
+                    },
                     t => return self.err(format!("expected field name after `.`, found {}", describe(&t))),
                 }
             } else if self.is_sym("[") && !self.nl_before() {

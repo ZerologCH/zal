@@ -1,20 +1,33 @@
 //! The native ABI layout (RFC 0002 §2-§3) is a contract with machine code:
 //! these tests pin tags, payload offsets and the context layout.
 
+use std::mem::MaybeUninit;
 use std::rc::Rc;
 
 use zal_vm::native::*;
 use zal_vm::value::ZMap;
 use zal_vm::Value;
 
-fn bytes(v: &Value) -> [u8; 24] {
-    // SAFETY: Value is 24 bytes; reading its bytes (padding included) is only
-    // used to inspect the tag and payload, which are always initialised.
-    unsafe { std::mem::transmute_copy::<Value, [u8; 24]>(v) }
+/// The raw bytes of a `Value`. Padding is uninitialised, so single bytes are
+/// only assumed initialised when a test looks at them.
+struct Raw([MaybeUninit<u8>; 24]);
+
+impl std::ops::Index<usize> for Raw {
+    type Output = u8;
+    fn index(&self, i: usize) -> &u8 {
+        // SAFETY: the tests only index the tag and payload bytes of the
+        // variant at hand, which are initialised.
+        unsafe { self.0[i].assume_init_ref() }
+    }
 }
 
-fn word(b: &[u8; 24], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+fn bytes(v: &Value) -> Raw {
+    // SAFETY: Value is 24 bytes and MaybeUninit<u8> accepts any byte.
+    Raw(unsafe { std::mem::transmute_copy::<Value, [MaybeUninit<u8>; 24]>(v) })
+}
+
+fn word(b: &Raw, at: usize) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|i| b[at + i]))
 }
 
 #[test]

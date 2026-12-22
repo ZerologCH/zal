@@ -553,6 +553,11 @@ fn probe_layout() -> Option<DataLayout> {
     unsafe fn word(p: *const u8, off: usize) -> usize {
         (p.add(off) as *const usize).read_unaligned()
     }
+    // Pointers are read as pointers, not as integers: an address loaded as
+    // `usize` has no provenance, so dereferencing it would be undefined.
+    unsafe fn ptr_at(p: *const u8, off: usize) -> *const u8 {
+        (p.add(off) as *const *const u8).read_unaligned()
+    }
     unsafe {
         // List: distinct capacity and length, find the three words.
         let mut v: Vec<Value> = Vec::with_capacity(7);
@@ -566,7 +571,7 @@ fn probe_layout() -> Option<DataLayout> {
         if *lv != TAG_LIST {
             return None;
         }
-        let alloc = word(lv, 8) as *const u8;
+        let alloc = ptr_at(lv, 8);
         if word(alloc, 0) != 1 || word(alloc, 8) != 1 {
             return None;
         }
@@ -582,14 +587,14 @@ fn probe_layout() -> Option<DataLayout> {
             return None;
         }
         let (fat_ptr, fat_len) = if word(rv, 16) == 2 { (8, 16) } else if word(rv, 8) == 2 { (16, 8) } else { return None };
-        let ra = word(rv, fat_ptr) as *const u8;
+        let ra = ptr_at(rv, fat_ptr);
         if word(ra, 0) != 1 || *ra.add(16) != TAG_INT || word(ra, 24) != 21 || word(ra, 40 + 8) != 22 {
             return None;
         }
         // Str uses the same fat-pointer shape.
         let s = Value::Str(Rc::from("abc"));
         let sv = &s as *const Value as *const u8;
-        if *sv != TAG_STR || word(sv, fat_len) != 3 || *(word(sv, fat_ptr) as *const u8).add(16) != b'a' {
+        if *sv != TAG_STR || word(sv, fat_len) != 3 || *ptr_at(sv, fat_ptr).add(16) != b'a' {
             return None;
         }
         // Variant: u16 tag at +8, payload pointer at +16 (null = none).
@@ -600,7 +605,7 @@ fn probe_layout() -> Option<DataLayout> {
         if *vv != TAG_VARIANT || (vv.add(8) as *const u16).read() != 0x1234 || (nv.add(8) as *const u16).read() != 0x4321 || word(nv, 16) != 0 {
             return None;
         }
-        let va = word(vv, 16) as *const u8;
+        let va = ptr_at(vv, 16);
         if va.is_null() || word(va, 0) != 1 || *va.add(16) != TAG_INT || word(va, 24) != 77 {
             return None;
         }

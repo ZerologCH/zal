@@ -342,10 +342,78 @@ pub fn from_json(j: &J, ty: &Ty, p: &Program) -> Result<Value, String> {
                 (None, None) => None,
                 _ => return Err(bad()),
             };
-            Value::Variant(tag as u16, pv)
+            Value::Variant(u16::try_from(tag).map_err(|_| bad())?, pv)
         }
         _ => return Err(bad()),
     })
+}
+
+/// Whether `v`, built outside the VM, has the shape of `ty`. Machine code
+/// relies on declared types without looking at tags, so every value a host or
+/// an embedder passes in is checked once, here. Task handles and functions
+/// belong to a run and never come from outside.
+///
+/// No recursion. Each value's own tag and size are always looked at; only the
+/// contents of a shared container are visited once per type.
+pub fn conforms(v: &Value, ty: &Ty, p: &Program) -> bool {
+    let mut seen: std::collections::HashSet<(*const u8, *const Ty)> = Default::default();
+    // True when the contents at `at` still have to be visited as `t`.
+    let mut first = |shared: bool, at: *const u8, t: &Ty| !shared || seen.insert((at, t as *const Ty));
+    let mut todo: Vec<(&Value, &Ty)> = vec![(v, ty)];
+    while let Some((v, ty)) = todo.pop() {
+        match (v, ty) {
+            (Value::Unit, Ty::Unit)
+            | (Value::Int(_), Ty::Int)
+            | (Value::Bool(_), Ty::Bool)
+            | (Value::Str(_), Ty::Str)
+            | (Value::Dur(_), Ty::Dur)
+            | (Value::Secret(_), Ty::Secret(_)) => {}
+            (Value::List(xs), Ty::List(t)) => {
+                if first(Rc::strong_count(xs) > 1, Rc::as_ptr(xs) as *const u8, ty) {
+                    todo.extend(xs.iter().map(|x| (x, &**t)));
+                }
+            }
+            (Value::Map(m), Ty::Map(t)) => {
+                if first(Rc::strong_count(m) > 1, Rc::as_ptr(m) as *const u8, ty) {
+                    todo.extend(m.iter().map(|(_, x)| (x, &**t)));
+                }
+            }
+            (Value::Tuple(xs), Ty::Tuple(ts)) if xs.len() == ts.len() => {
+                if first(Rc::strong_count(xs) > 1, Rc::as_ptr(xs) as *const u8, ty) {
+                    todo.extend(xs.iter().zip(ts));
+                }
+            }
+            (Value::Record(xs), Ty::Record(n)) => {
+                let Some(r) = p.record(n).filter(|r| r.fields.len() == xs.len()) else { return false };
+                if first(Rc::strong_count(xs) > 1, Rc::as_ptr(xs) as *const u8, ty) {
+                    todo.extend(xs.iter().zip(r.fields.iter().map(|(_, t)| t)));
+                }
+            }
+            (Value::Variant(tag, payload), _) => {
+                // The payload type this tag asks for; None = no such variant.
+                let want: Option<Option<&Ty>> = match ty {
+                    Ty::Option(t) => [None, Some(&**t)].get(*tag as usize).copied(),
+                    Ty::Result(a, b) => [Some(&**a), Some(&**b)].get(*tag as usize).copied(),
+                    Ty::Enum(n) => p.enum_def(n).and_then(|e| e.variants.get(*tag as usize)).map(|(_, t)| t.as_ref()),
+                    _ => None,
+                };
+                match (payload, want) {
+                    (None, Some(None)) => {}
+                    // The payload is one value: it is queued like any other
+                    // and its own tag is looked at again. Skipping it here is
+                    // sound because address and payload type are both equal.
+                    (Some(x), Some(Some(t))) => {
+                        if first(Rc::strong_count(x) > 1, Rc::as_ptr(x) as *const u8, t) {
+                            todo.push((x, t));
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn short(j: &J) -> String {

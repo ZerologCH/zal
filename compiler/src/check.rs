@@ -173,7 +173,8 @@ pub struct Compiler {
     /// Type parameter bindings of the declaration being checked.
     tenv: HashMap<String, Ty>,
     /// Instances: name (`map<Int, Str>`) -> function index.
-    instances: HashMap<String, u32>,
+    /// By name and type arguments, not by their text.
+    instances: HashMap<(String, Vec<Ty>), u32>,
     inst_reqs: Vec<InstReq>,
     inst_queue: Vec<(String, String, Vec<Ty>, u32, String, u32)>,
     /// Instance compilation: keep editor hover to the generic body.
@@ -274,6 +275,23 @@ impl Compiler {
     fn run(&mut self, modules: &[Module], fuse_ops: bool) -> Result<(ir::Program, HashMap<usize, Ty>), Vec<Diag>> {
     let c = self;
     let mut errors = Vec::new();
+    for m in modules {
+        c.file = m.file.clone();
+        for item in &m.items {
+            let n = match item {
+                Item::Record { fields, .. } => fields.len(),
+                Item::Enum { variants, .. } => variants.len(),
+                Item::Extern { params, .. } => params.len(),
+                Item::Func(f) => f.params.len(),
+            };
+            if let Err(e) = c.n16(n, item.line()) {
+                errors.push(e);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     if let Err(e) = c.declare(modules) {
         return Err(vec![e]);
     }
@@ -581,6 +599,22 @@ impl Compiler {
         Err(Diag { file: self.file.clone(), line, col: 0, msg: msg.into() })
     }
 
+    /// Counts and indices in the IR have 16 bits. Every narrowing goes through
+    /// here: a silently cut number would make the static types wrong.
+    fn n16(&self, n: usize, line: u32) -> CResult<u16> {
+        match u16::try_from(n) {
+            Ok(n) => Ok(n),
+            Err(_) => self.err(line, format!("too many parts: {n} elements, fields, variants or arguments; the limit is {}", u16::MAX)),
+        }
+    }
+
+    fn local_count(&self, max: u16, line: u32) -> CResult<u16> {
+        if max == u16::MAX {
+            return self.err(line, format!("function too large: more than {} local variables", u16::MAX - 1));
+        }
+        Ok(max)
+    }
+
     // ---------- declarations ----------
 
     fn declare(&mut self, modules: &[Module]) -> CResult<()> {
@@ -597,6 +631,9 @@ impl Compiler {
                 };
                 if !seen.insert(name.clone()) {
                     return self.err(line, format!("`{name}` is declared twice"));
+                }
+                if matches!(item, Item::Record { .. } | Item::Enum { .. }) && (crate::hints::BUILTIN_TYPES.contains(&name.as_str()) || name == "Never") {
+                    return self.err(line, format!("`{name}` is a built-in type; choose another name"));
                 }
                 match item {
                     Item::Record { name, tparams, fields, .. } if !tparams.is_empty() => {
@@ -924,10 +961,24 @@ impl Compiler {
         Ok(())
     }
 
+    /// `Never` (the type of code that does not return) fits any type, but only
+    /// as a whole: there is no value then. Inside a type it would let one value
+    /// pass as another type, so constructors `embed` their parts.
     fn unify(&mut self, a: &Ty, b: &Ty, line: u32, what: &str) -> CResult<()> {
+        if self.prune(a) == Ty::Never || self.prune(b) == Ty::Never {
+            return Ok(());
+        }
+        self.unify_in(a, b, line, what)
+    }
+
+    /// The type of a part that goes into a larger type.
+    fn embed(&mut self, t: Ty) -> Ty {
+        if self.prune(&t) == Ty::Never { self.fresh() } else { t }
+    }
+
+    fn unify_in(&mut self, a: &Ty, b: &Ty, line: u32, what: &str) -> CResult<()> {
         let (a, b) = (self.prune(a), self.prune(b));
         let ok = match (&a, &b) {
-            (Ty::Never, _) | (_, Ty::Never) => true,
             (Ty::Var(x), Ty::Var(y)) if x == y => true,
             (Ty::Var(x), t) | (t, Ty::Var(x)) => {
                 if self.occurs(*x, t) {
@@ -937,21 +988,21 @@ impl Compiler {
                 true
             }
             (Ty::List(x), Ty::List(y)) | (Ty::Map(x), Ty::Map(y)) | (Ty::Option(x), Ty::Option(y)) | (Ty::Task(x), Ty::Task(y)) | (Ty::Secret(x), Ty::Secret(y)) => {
-                return self.unify(x, y, line, what);
+                return self.unify_in(x, y, line, what);
             }
             (Ty::Result(a1, b1), Ty::Result(a2, b2)) => {
-                self.unify(a1, a2, line, what)?;
-                return self.unify(b1, b2, line, what);
+                self.unify_in(a1, a2, line, what)?;
+                return self.unify_in(b1, b2, line, what);
             }
             (Ty::Tuple(x), Ty::Tuple(y)) if x.len() == y.len() => {
                 for (p, q) in x.iter().zip(y.iter()) {
-                    self.unify(p, q, line, what)?;
+                    self.unify_in(p, q, line, what)?;
                 }
                 true
             }
             (Ty::App(n, x), Ty::App(m, y)) if n == m && x.len() == y.len() => {
                 for (p, q) in x.iter().zip(y.iter()) {
-                    self.unify(p, q, line, what)?;
+                    self.unify_in(p, q, line, what)?;
                 }
                 true
             }
@@ -960,9 +1011,9 @@ impl Compiler {
                     return self.err(line, format!("{what}: expected `{a}`, found `{b}`; function types must list the same effects (annotate the closure or the parameter with the effects it may use)"));
                 }
                 for (p, q) in px.iter().zip(py.iter()) {
-                    self.unify(p, q, line, what)?;
+                    self.unify_in(p, q, line, what)?;
                 }
-                return self.unify(rx, ry, line, what);
+                return self.unify_in(rx, ry, line, what);
             }
             _ => a == b,
         };
@@ -1040,7 +1091,8 @@ impl Compiler {
     fn declare_local(&mut self, name: &str, ty: Ty, mutable: bool) -> u16 {
         let c = self.cx();
         let slot = c.next;
-        c.next += 1;
+        // Saturates; `local_count` refuses such a function.
+        c.next = c.next.saturating_add(1);
         c.max = c.max.max(c.next);
         c.decls.push((slot, ty.clone(), name.starts_with('$')));
         c.scopes.last_mut().unwrap().push(Local { name: name.to_string(), slot, ty, mutable });
@@ -1240,13 +1292,14 @@ impl Compiler {
         let mut c = self.ctx.pop().unwrap();
         self.replay.insert(idx, std::mem::take(&mut c.replay));
         self.take_fixups(idx, &mut c);
+        let nlocals = self.local_count(c.max, f.line)?;
         let slot_tags = self.slot_tags(&c);
         self.out[idx as usize] = Some(ir::Function {
             name: name.to_string(),
             kind,
             params: c.params,
             ret,
-            locals: c.max,
+            locals: nlocals,
             code: c.code,
             lines: c.lines,
             effects,
@@ -1310,7 +1363,8 @@ impl Compiler {
         let targs: Vec<Ty> = r.targs.iter().map(|t| close(&self.subst, t)).collect();
         let (name, file, line) = (r.name.clone(), r.file.clone(), r.line);
         let key = format!("{name}<{}>", targs.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", "));
-        if let Some(i) = self.instances.get(&key) {
+        let id = (name.clone(), targs.clone());
+        if let Some(i) = self.instances.get(&id) {
             self.inst_reqs[req].resolved = Some(*i);
             return Ok(*i);
         }
@@ -1319,7 +1373,7 @@ impl Compiler {
         }
         let idx = self.out.len() as u32;
         self.out.push(None);
-        self.instances.insert(key.clone(), idx);
+        self.instances.insert(id, idx);
         self.inst_queue.push((key, name, targs, idx, file, line));
         self.inst_reqs[req].resolved = Some(idx);
         Ok(idx)
@@ -1440,6 +1494,7 @@ impl Compiler {
         self.unify(&ret, &t, line, "concurrent block")?;
         self.emit(Op::Ret, line);
         let mut c = self.ctx.pop().unwrap();
+        let nlocals = self.local_count(c.max, line)?;
         let slot_tags = self.slot_tags(&c);
         let idx = self.out.len() as u32;
         self.replay.insert(idx, std::mem::take(&mut c.replay));
@@ -1450,7 +1505,7 @@ impl Compiler {
             kind: FnKind::Lifted,
             params: c.params,
             ret: rt.clone(),
-            locals: c.max,
+            locals: nlocals,
             code: c.code,
             lines: c.lines,
             effects,
@@ -1494,7 +1549,7 @@ impl Compiler {
         for s in &caps {
             self.emit(Op::LoadLocal(*s), line);
         }
-        self.emit(Op::Spawn(idx, caps.len() as u16), line);
+        self.emit(Op::Spawn(idx, self.n16(caps.len(), line)?), line);
         Ok(t)
     }
 
@@ -1600,7 +1655,7 @@ impl Compiler {
                     let parts: Vec<Ty> = (0..names.len()).map(|_| self.fresh()).collect();
                     self.unify(&Ty::Tuple(parts.clone()), &t, *line, "tuple destructuring")?;
                     // SplitTuple pushes the elements in order; store them back to front.
-                    self.emit(Op::SplitTuple(names.len() as u16), *line);
+                    self.emit(Op::SplitTuple(self.n16(names.len(), *line)?), *line);
                     for (i, n) in names.iter().enumerate() {
                         self.note_local(n, &parts[i], *line);
                     }
@@ -1873,6 +1928,7 @@ impl Compiler {
         let idx = self.out.len() as u32;
         self.replay.insert(idx, std::mem::take(&mut c.replay));
         self.take_fixups(idx, &mut c);
+        let nlocals = self.local_count(c.max, line)?;
         let slot_tags = self.slot_tags(&c);
         let rt = self.prune(&ret);
         self.out.push(Some(ir::Function {
@@ -1880,7 +1936,7 @@ impl Compiler {
             kind: FnKind::Lifted,
             params: c.params,
             ret: rt.clone(),
-            locals: c.max,
+            locals: nlocals,
             code: c.code,
             lines: c.lines,
             effects: effects.clone(),
@@ -1888,11 +1944,12 @@ impl Compiler {
             slot_tags,
             slot_seal: 0,
         }));
+        let rt = self.embed(rt);
         let fty = Ty::Fn(ptys.iter().map(|t| self.prune(t)).collect(), Box::new(rt), effects);
         for (_, slot, _) in &caps {
             self.emit(Op::LoadLocal(*slot), line);
         }
-        let k = caps.len() as u16;
+        let k = self.n16(caps.len(), line)?;
         if k > 0 {
             self.emit(Op::MakeTuple(k), line);
         }
@@ -1945,7 +2002,7 @@ impl Compiler {
             Ty::Fn(ps, r, effs) => {
                 self.check_effects(&effs, line, desc)?;
                 self.args_against(desc, &ps, args, line)?;
-                let pc = self.emit(Op::Call(u32::MAX, args.len() as u16 + 1), line);
+                let pc = self.emit(Op::Call(u32::MAX, self.n16(args.len() + 1, line)?), line);
                 let t = Ty::Fn(ps, r.clone(), effs);
                 self.cx().fixups.push((pc, Fix::Apply(t.clone())));
                 self.cx().replay.fn_edges.push((t, line));
@@ -1996,6 +2053,7 @@ impl Compiler {
                 if n == "None" {
                     self.emit(Op::MakeVariant(0, false), line);
                     let t = self.fresh();
+                    let t = self.embed(t);
                     return Ok(Ty::Option(Box::new(t)));
                 }
                 if self.is_fn_name(n) {
@@ -2033,7 +2091,7 @@ impl Compiler {
                         match fields.iter().position(|(n, _)| n == f) {
                             Some(i) => {
                                 let ft = fields[i].1.clone();
-                                self.emit(Op::FieldGet(i as u16), line);
+                                self.emit(Op::FieldGet(self.n16(i, line)?), line);
                                 Ok(ft)
                             }
                             None => self.err(line, format!("record `{r}` has no field `{f}`")),
@@ -2043,7 +2101,7 @@ impl Compiler {
                         let fields = self.app_fields(&r, &args)?;
                         match fields.iter().position(|(n, _)| n == f) {
                             Some(i) => {
-                                self.emit(Op::FieldGet(i as u16), line);
+                                self.emit(Op::FieldGet(self.n16(i, line)?), line);
                                 Ok(fields[i].1.clone().unwrap_or(Ty::Unit))
                             }
                             None => self.err(line, format!("record `{r}` has no field `{f}`")),
@@ -2127,7 +2185,8 @@ impl Compiler {
                     let t = self.expr(x)?;
                     self.unify(&elem, &t, x.line, "list element")?;
                 }
-                self.emit(Op::MakeList(es.len() as u16), line);
+                self.emit(Op::MakeList(self.n16(es.len(), line)?), line);
+                let elem = self.embed(elem);
                 Ok(Ty::List(Box::new(elem)))
             }
             ExprKind::Tuple(es) => {
@@ -2135,7 +2194,8 @@ impl Compiler {
                 for x in es {
                     ts.push(self.expr(x)?);
                 }
-                self.emit(Op::MakeTuple(es.len() as u16), line);
+                self.emit(Op::MakeTuple(self.n16(es.len(), line)?), line);
+                let ts = ts.into_iter().map(|t| self.embed(t)).collect();
                 Ok(Ty::Tuple(ts))
             }
             ExprKind::Record { name, fields } if self.gtypes.get(name).is_some_and(|g| !g.is_enum) => {
@@ -2158,7 +2218,7 @@ impl Compiler {
                     let t = self.expr_with(v, Some(&ft))?;
                     self.unify(&ft, &t, v.line, &format!("field `{f}`"))?;
                 }
-                self.emit(Op::MakeRecord(decl.len() as u16), line);
+                self.emit(Op::MakeRecord(self.n16(decl.len(), line)?), line);
                 let t = Ty::App(name.clone(), vars);
                 self.check_app(&t, line)?;
                 Ok(t)
@@ -2182,7 +2242,7 @@ impl Compiler {
                     let t = self.expr(v)?;
                     self.unify(ft, &t, v.line, &format!("field `{f}`"))?;
                 }
-                self.emit(Op::MakeRecord(decl.len() as u16), line);
+                self.emit(Op::MakeRecord(self.n16(decl.len(), line)?), line);
                 Ok(Ty::Record(name.clone()))
             }
             ExprKind::Try(inner) => {
@@ -2222,7 +2282,8 @@ impl Compiler {
                 for x in es {
                     ts.push(self.spawn_lifted(LiftBody::Expr(x), x.line)?);
                 }
-                self.emit(Op::AwaitAll(es.len() as u16), line);
+                self.emit(Op::AwaitAll(self.n16(es.len(), line)?), line);
+                let ts = ts.into_iter().map(|t| self.embed(t)).collect();
                 Ok(Ty::Tuple(ts))
             }
             ExprKind::Race(es) => {
@@ -2235,7 +2296,7 @@ impl Compiler {
                     let bt = self.spawn_lifted(LiftBody::Expr(x), x.line)?;
                     self.unify(&t, &bt, x.line, "race branches")?;
                 }
-                self.emit(Op::Race(es.len() as u16), line);
+                self.emit(Op::Race(self.n16(es.len(), line)?), line);
                 Ok(t)
             }
             ExprKind::Timeout { dur, body } => {
@@ -2244,6 +2305,7 @@ impl Compiler {
                 let dt = self.expr(dur)?;
                 self.unify(&Ty::Dur, &dt, line, "timeout duration")?;
                 self.emit(Op::AwaitTimeout, line);
+                let t = self.embed(t);
                 Ok(Ty::Option(Box::new(t)))
             }
             ExprKind::Retry { attempts, backoff, body } => {
@@ -2266,7 +2328,7 @@ impl Compiler {
                 for s in &caps {
                     self.emit(Op::LoadLocal(*s), line);
                 }
-                self.emit(Op::Call(fidx, caps.len() as u16), line);
+                self.emit(Op::Call(fidx, self.n16(caps.len(), line)?), line);
                 self.emit(Op::StoreLocal(r), line);
                 self.emit(Op::LoadLocal(i), line);
                 self.emit(Op::Const(one), line);
@@ -2299,6 +2361,7 @@ impl Compiler {
             }
             ExprKind::Spawn(inner) => {
                 let t = self.spawn_lifted(LiftBody::Expr(inner), line)?;
+                let t = self.embed(t);
                 Ok(Ty::Task(Box::new(t)))
             }
             ExprKind::Await(inner) => {
@@ -2348,7 +2411,7 @@ impl Compiler {
         for s in &caps {
             self.emit(Op::LoadLocal(*s), line);
         }
-        self.emit(Op::Call(fidx, caps.len() as u16), line);
+        self.emit(Op::Call(fidx, self.n16(caps.len(), line)?), line);
         self.emit(Op::CkptLeave(fidx), line);
         let end = self.here();
         self.patch(j, end);
@@ -2412,6 +2475,9 @@ impl Compiler {
             }
             self.enums.insert(k.clone(), variants);
             self.enum_order.push(k.clone());
+            let most = members.iter().map(|&m| self.lambdas[m].ncaps as usize).max().unwrap_or(0);
+            // Slots of `$apply` and arguments of the calls it makes.
+            self.n16(1 + ps.len() + most, 0)?;
             let p = ps.len() as u16;
             let mut code = Vec::new();
             if members.is_empty() {
@@ -2660,7 +2726,7 @@ impl Compiler {
                         self.no_secret_operand(op, &t, line)?;
                         self.unify(&Ty::Str, &t, line, "string concatenation")?;
                     }
-                    self.emit(Op::ConcatN(parts.len() as u16), line);
+                    self.emit(Op::ConcatN(self.n16(parts.len(), line)?), line);
                     return Ok(Ty::Str);
                 }
                 // Not a string chain: fold left-to-right like the generic path.
@@ -2749,8 +2815,9 @@ impl Compiler {
         for s in &caps {
             self.emit(Op::LoadLocal(*s), line);
         }
-        self.emit(Op::BudgetSpawn(fidx, caps.len() as u16), line);
+        self.emit(Op::BudgetSpawn(fidx, self.n16(caps.len(), line)?), line);
         self.emit(Op::BudgetAwait, line);
+        let t = self.embed(t);
         Ok(Ty::Result(Box::new(t), Box::new(Ty::Enum("BudgetError".into()))))
     }
 
@@ -2766,13 +2833,13 @@ impl Compiler {
             };
             let vars: Vec<Ty> = g.tparams.iter().map(|_| self.fresh()).collect();
             let payload = self.app_fields(en, &vars)?[i].1.clone();
-            return Ok((Ty::App(en.clone(), vars), i as u16, payload));
+            return Ok((Ty::App(en.clone(), vars), self.n16(i, line)?, payload));
         }
         let Some(vs) = self.enums.get(en) else {
             return self.err(line, format!("unknown enum `{en}`"));
         };
         match vs.iter().position(|(n, _)| n == vn) {
-            Some(i) => Ok((Ty::Enum(en.clone()), i as u16, vs[i].1.clone())),
+            Some(i) => Ok((Ty::Enum(en.clone()), self.n16(i, line)?, vs[i].1.clone())),
             None => self.err(line, format!("enum `{en}` has no variant `{vn}`")),
         }
     }
@@ -2828,7 +2895,7 @@ impl Compiler {
             self.args_against(name, &params, args, line)?;
             let req = self.inst_reqs.len();
             self.inst_reqs.push(InstReq { name: name.to_string(), targs: vars, file: self.file.clone(), line, resolved: None });
-            let pc = self.emit(Op::Call(u32::MAX, args.len() as u16), line);
+            let pc = self.emit(Op::Call(u32::MAX, self.n16(args.len(), line)?), line);
             self.cx().fixups.push((pc, Fix::Inst(req)));
             self.cx().replay.inst_edges.push((req, line));
             return Ok(ret);
@@ -2839,6 +2906,7 @@ impl Compiler {
                     return self.err(line, format!("`{name}` takes one value"));
                 }
                 let t = self.expr(&args[0])?;
+                let t = self.embed(t);
                 let (tag, ty) = match name {
                     "Some" => (1, Ty::Option(Box::new(t))),
                     "Ok" => (0, Ty::Result(Box::new(t), Box::new(self.fresh()))),
@@ -2856,7 +2924,7 @@ impl Compiler {
             }
             self.check_effects(&effects, line, name)?;
             self.args_against(name, &params, args, line)?;
-            self.emit(Op::Call(idx, args.len() as u16), line);
+            self.emit(Op::Call(idx, self.n16(args.len(), line)?), line);
             self.cx().replay.edges.push((idx, line));
             return Ok(ret);
         }
@@ -2864,7 +2932,7 @@ impl Compiler {
             let (idx, params, ret, effect) = (sig.idx, sig.params.clone(), sig.ret.clone(), sig.effect.clone());
             self.check_effects(std::slice::from_ref(&effect), line, name)?;
             self.args_against(name, &params, args, line)?;
-            self.emit(Op::Extern(idx, args.len() as u16), line);
+            self.emit(Op::Extern(idx, self.n16(args.len(), line)?), line);
             // Reading a secret is free of side effects and its opaque value
             // cannot steer control flow: safe to repeat on resume.
             if !effect.starts_with("secret.") {
@@ -2965,7 +3033,7 @@ impl Compiler {
             Builtin::AwaitAny => self.hazard(line, "`await_any`", "the task that finishes first depends on timing, so a resume can take another branch"),
             _ => {}
         }
-        self.emit(Op::Builtin(b, args.len() as u16), line);
+        self.emit(Op::Builtin(b, self.n16(args.len(), line)?), line);
         Ok(ret)
     }
 
@@ -3134,7 +3202,7 @@ impl Compiler {
                 }
                 let fields = self.app_fields(en, args)?;
                 match fields.iter().position(|(n, _)| n == last) {
-                    Some(i) => Ok((i as u16, fields[i].1.clone())),
+                    Some(i) => Ok((self.n16(i, line)?, fields[i].1.clone())),
                     None => self.err(line, format!("enum `{en}` has no variant `{last}`")),
                 }
             }

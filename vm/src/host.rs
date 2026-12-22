@@ -469,11 +469,19 @@ impl Host for JsonlHost {
         let hello = json!({ "hello": { "protocol": 2, "run_id": run.run_id, "resume": !run.completed.is_empty(), "completed": run.completed } });
         writeln!(self.stdin, "{hello}").and_then(|_| self.stdin.flush()).map_err(|e| format!("host pipe closed: {e}"))?;
         let refuse = |why: String| format!("host does not speak host protocol v2 ({why}); durable runs (--run-id) need a v2 host, see SPEC §9");
-        let line = self.rx.recv_timeout(self.hello_timeout).map_err(|e| match e {
-            RecvTimeoutError::Timeout => refuse(format!("no hello within {} ms", self.hello_timeout.as_millis())),
-            RecvTimeoutError::Disconnected => refuse("host exited".into()),
-        })?;
-        let j: J = serde_json::from_str(&line).map_err(|_| refuse("first line is not JSON".into()))?;
+        let until = Instant::now() + self.hello_timeout;
+        let j: J = loop {
+            let line = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|e| match e {
+                RecvTimeoutError::Timeout => refuse(format!("no hello within {} ms", self.hello_timeout.as_millis())),
+                RecvTimeoutError::Disconnected => refuse("host exited".into()),
+            })?;
+            let j: J = serde_json::from_str(&line).map_err(|_| refuse("first line is not JSON".into()))?;
+            // A late answer to a cancelled call of an earlier run.
+            if j.get("hello").is_none() && j.get("id").and_then(J::as_u64).is_some_and(|id| self.cancelled.remove(&id)) {
+                continue;
+            }
+            break j;
+        };
         match j.get("hello").and_then(|h| h.get("protocol")).and_then(J::as_u64) {
             Some(2) => Ok(()),
             Some(v) => Err(refuse(format!("host answered protocol {v}"))),

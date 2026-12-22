@@ -33,7 +33,7 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 
 ## Status
 
-Version 0.4.0-dev, stage 0, working and tested:
+Version 0.4.1, stage 0, working and tested:
 
 - compiler (types, effects, capabilities), IR v1/v2/v3 with verifier, VM;
 - **generics** (0.4): `fn map<T, U>(..)`, `struct Pair<A, B>`, `enum

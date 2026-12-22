@@ -55,8 +55,6 @@ pub(crate) struct Imports {
     pub(crate) lay: Option<DataLayout>,
     /// Address of `zal_vm::native::jit_constants` (JIT only, with `lay`).
     pub(crate) kconst: Option<usize>,
-    /// `zal_ir::tag_seal` of the program being compiled (0 = not computed).
-    pub(crate) seal: u64,
     /// `zal_rt_list_one` (JIT with inline data access only).
     pub(crate) list_one: Option<FuncId>,
 }
@@ -180,7 +178,7 @@ pub(crate) fn declare_imports<M: Module>(m: &mut M) -> Result<Imports, String> {
     let drop = m.declare_function("zal_rt_drop", Linkage::Import, &drop_sig).map_err(|e| e.to_string())?;
     let v2 = if RT_V2 { Some(declare_v2(m)?) } else { None };
     let v3 = if RT_V2 { Some(declare_v3(m)?) } else { None };
-    Ok(Imports { op, tick, trap, clone, drop, v2, v3, lay: None, kconst: None, seal: 0, list_one: None })
+    Ok(Imports { op, tick, trap, clone, drop, v2, v3, lay: None, kconst: None, list_one: None })
 }
 
 /// Ops with inline code (for tests/reporting); all others use `zal_rt_op`.
@@ -336,8 +334,6 @@ struct Gen<'a, 'b> {
     lay: Option<DataLayout>,
     kconst: Option<usize>,
     list_one: Option<FuncRef>,
-    /// `slot_tags` of this function (empty unless inline data access is on).
-    stags: Vec<u16>,
     /// Mirror of the top operand slots (last = top); `None` = only in memory.
     vs: Vec<Option<M>>,
     /// Mirror of locals.
@@ -365,26 +361,6 @@ struct Gen<'a, 'b> {
     nloc: i64,
     /// Slot index (from base) of sp at the start of the current region.
     sd0: i64,
-}
-
-/// Value tag of a static type (RFC 0002 §3 numbering; Variant 9, Task 10).
-fn ty_tag(t: &zal_ir::Ty) -> Option<u8> {
-    use zal_ir::Ty;
-    Some(match t {
-        Ty::Unit => 0,
-        Ty::Int => 1,
-        Ty::Bool => 2,
-        Ty::Str => 3,
-        Ty::Dur => 4,
-        Ty::List(_) => 5,
-        Ty::Map(_) => 6,
-        Ty::Tuple(_) => 7,
-        Ty::Record(_) => 8,
-        Ty::Option(_) | Ty::Result(..) | Ty::Enum(_) => 9,
-        Ty::Task(_) => 10,
-        // Param/App/Fn are checker-only and never reach the IR.
-        Ty::Var(_) | Ty::Never | Ty::Secret(_) | Ty::Param(_) | Ty::App(..) | Ty::Fn(..) => return None,
-    })
 }
 
 fn mem() -> MemFlagsData {
@@ -542,7 +518,6 @@ impl Gen<'_, '_> {
             | Op::JumpIfFalse(_)
             | Op::JumpIfTrue(_)
             | Op::JumpIfNotLt(_) => true,
-            Op::LenLocal(a) => self.lay.is_some() && self.static_tag(a) == Some(TAG_LIST),
             _ => false,
         }
     }
@@ -621,26 +596,9 @@ impl Gen<'_, '_> {
             return *m;
         }
         let at = self.local(l);
-        let m = match self.static_tag(l) {
-            Some(t) => self.known_at(at, t),
-            None => self.load_m(at),
-        };
+        let m = self.load_m(at);
         self.locs.insert(l, m);
         m
-    }
-
-    /// Static tag of local `l` from the checker (`slot_tags`), JIT only.
-    fn static_tag(&self, l: u16) -> Option<u8> {
-        let v = *self.stags.get(l as usize)?;
-        let t = (v & 0xFF) as u8;
-        (t != 0xFF).then_some(t)
-    }
-
-    /// Static element tag of the List in local `l`.
-    fn static_elem(&self, l: u16) -> Option<u8> {
-        let v = *self.stags.get(l as usize)?;
-        let t = (v >> 8) as u8;
-        ((v & 0xFF) as u8 == TAG_LIST && t != 0xFF).then_some(t)
     }
 
     /// Move the top operand (raw) to `dst`; a known plain mirror needs only
@@ -652,73 +610,6 @@ impl Gen<'_, '_> {
                 let src = self.top(1);
                 self.copy_value(dst, src);
             }
-        }
-    }
-
-    /// Drop the old value of local `l` before it is overwritten. Without a
-    /// mirror, a static tag still helps: the slot holds Unit (never stored)
-    /// or a value of that tag.
-    fn drop_local_old(&mut self, l: u16, old: Option<M>, at: Value) {
-        match (old, self.static_tag(l)) {
-            (None, Some(t)) if (self.plain_mask() >> t) & 1 == 1 => {}
-            (None, Some(t)) => {
-                let tg = self.b.ins().load(types::I8, mem(), at, 0);
-                let set = self.b.ins().icmp_imm_u(IntCC::NotEqual, tg, TAG_UNIT as i64);
-                let d = self.b.create_block();
-                let done = self.b.create_block();
-                self.b.ins().brif(set, d, &[], done, &[]);
-                self.b.switch_to_block(d);
-                self.drop_elem(at, Some(t));
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
-            }
-            _ => self.drop_owned(old, at),
-        }
-    }
-
-    /// Static tag of field `f` of the Record in local `l`.
-    fn static_field(&self, l: u16, f: u16) -> Option<u8> {
-        let v = *self.stags.get(l as usize)?;
-        if (v & 0xFF) as u8 != TAG_RECORD || (v >> 8) == 0xFF {
-            return None;
-        }
-        let r = self.prog.records.get((v >> 8) as usize)?;
-        ty_tag(&r.fields.get(f as usize)?.1)
-    }
-
-    /// Mirror of a value at `addr` whose tag is statically `t` (word loaded;
-    /// Bool words cleaned to 0/1).
-    fn known_at(&mut self, addr: Value, t: u8) -> M {
-        let w = self.b.ins().load(types::I64, mem(), addr, VAL_PAYLOAD);
-        let w = if t == TAG_BOOL {
-            let b = self.b.ins().ireduce(types::I8, w);
-            self.b.ins().uextend(types::I64, b)
-        } else {
-            w
-        };
-        M { tag: Tag::Known(t), w }
-    }
-
-    /// Clone `src` (an element whose tag may be statically known) into `dst`.
-    fn clone_elem(&mut self, dst: Value, src: Value, et: Option<u8>) -> M {
-        match et {
-            Some(t) => {
-                let m = self.known_at(src, t);
-                self.clone_into(dst, src, Some(m));
-                m
-            }
-            None => self.clone_out(dst, src),
-        }
-    }
-
-    /// Drop an element whose tag may be statically known.
-    fn drop_elem(&mut self, at: Value, et: Option<u8>) {
-        match et {
-            Some(t) => {
-                let w = self.b.ins().iconst(types::I64, 0);
-                self.drop_owned(Some(M { tag: Tag::Known(t), w }), at);
-            }
-            None => self.drop_owned(None, at),
         }
     }
 
@@ -1252,7 +1143,7 @@ impl Gen<'_, '_> {
         let e = self.peek(1);
         let old = self.locs.get(&l).copied();
         let dst = self.local(l);
-        self.drop_local_old(l, old, dst);
+        self.drop_owned(old, dst);
         if let Some(m @ M { tag: Tag::Known(t), .. }) = e {
             if tag_is_plain(t) && self.lazy {
                 // Plain: copy from the mirror, no operand memory involved.
@@ -1982,10 +1873,9 @@ impl Gen<'_, '_> {
                     let elem = g.list_elem(p, i);
                     let old = g.locs.get(&(b + 2)).copied();
                     let var = g.local(b + 2);
-                    g.drop_local_old(b + 2, old, var);
+                    g.drop_owned(old, var);
                     let var = g.local(b + 2);
-                    let et = g.static_elem(b);
-                    let m = g.clone_elem(var, elem, et);
+                    let m = g.clone_out(var, elem);
                     g.locs.insert(b + 2, m);
                     let i1 = g.b.ins().iadd_imm_s(i, 1);
                     let m = g.known(TAG_INT, i1);
@@ -2005,8 +1895,7 @@ impl Gen<'_, '_> {
                     g.or_generic(pc, ok);
                     let elem = g.list_elem(p, i);
                     let dst = g.top(0);
-                    let et = g.static_elem(a);
-                    let m = g.clone_elem(dst, elem, et);
+                    let m = g.clone_out(dst, elem);
                     g.vs.push(Some(m));
                     g.bump_sp(1);
                     None
@@ -2064,8 +1953,7 @@ impl Gen<'_, '_> {
                     let p = g.agg_ptr(addr, ms[0].w);
                     let src = g.agg_field(pc, addr, p, f);
                     let dst = g.top(0);
-                    let ft = g.static_field(a, f);
-                    let m = g.clone_elem(dst, src, ft);
+                    let m = g.clone_out(dst, src);
                     g.vs.push(Some(m));
                     g.bump_sp(1);
                     None
@@ -2118,10 +2006,9 @@ impl Gen<'_, '_> {
                     let src = g.b.ins().iadd_imm_s(p, 16);
                     let old = g.locs.get(&b).copied();
                     let dst = g.local(b);
-                    g.drop_local_old(b, old, dst);
+                    g.drop_owned(old, dst);
                     let dst = g.local(b);
-                    let pt = g.static_tag(b);
-                    let m = g.clone_elem(dst, src, pt);
+                    let m = g.clone_out(dst, src);
                     g.locs.insert(b, m);
                     None
                 })
@@ -2203,8 +2090,7 @@ impl Gen<'_, '_> {
                     g.upd_helper(pc, bi, a, 2, join);
                     g.b.switch_to_block(fast);
                     let dst = g.list_elem(p, i);
-                    let et = g.static_elem(a);
-                    g.drop_elem(dst, et);
+                    g.drop_owned(None, dst);
                     let dst = g.list_elem(p, i);
                     g.move_top_to(dst);
                     g.b.ins().jump(join, &[]);
@@ -2236,8 +2122,7 @@ impl Gen<'_, '_> {
                     g.upd_helper(pc, bi, a, 1, join);
                     g.b.switch_to_block(fast);
                     let at = g.list_elem(p, i);
-                    let et = g.static_elem(a);
-                    g.drop_elem(at, et);
+                    g.drop_owned(None, at);
                     let last = g.b.ins().iadd_imm_s(len, -1);
                     let lay = g.lay.unwrap();
                     g.b.ins().store(mem(), last, p, lay.list_len);
@@ -2253,15 +2138,7 @@ impl Gen<'_, '_> {
                     g.b.ins().brif(more, body, &[], join, &[]);
                     g.b.switch_to_block(body);
                     let nx = g.b.ins().iadd_imm_s(cur, VALUE_SIZE);
-                    if et.is_some_and(tag_is_plain) || et == Some(TAG_TASK) {
-                        // Plain elements: tag byte and payload word are all.
-                        let t = g.b.ins().load(types::I64, mem(), nx, 0);
-                        let w = g.b.ins().load(types::I64, mem(), nx, VAL_PAYLOAD);
-                        g.b.ins().store(mem(), t, cur, 0);
-                        g.b.ins().store(mem(), w, cur, VAL_PAYLOAD);
-                    } else {
-                        g.copy_value(cur, nx);
-                    }
+                    g.copy_value(cur, nx);
                     g.b.ins().jump(lp, &[BlockArg::Value(nx)]);
                     g.b.switch_to_block(join);
                     None
@@ -2380,17 +2257,6 @@ pub(crate) fn translate<M: Module>(
         lay: if imp.v2.is_some() { imp.lay } else { None },
         kconst: if imp.v2.is_some() && imp.lay.is_some() { imp.kconst } else { None },
         list_one: if imp.v2.is_some() && imp.lay.is_some() { list_one_ref } else { None },
-        // Slot tags only with a valid seal (compiled in this process, unchanged).
-        stags: if imp.v2.is_some()
-            && imp.lay.is_some()
-            && std::env::var("ZAL_NO_SLOT_TAGS").is_err()
-            && imp.seal != 0
-            && prog.functions[fidx].slot_seal == imp.seal
-        {
-            prog.functions[fidx].slot_tags.clone()
-        } else {
-            Vec::new()
-        },
         vs: Vec::new(),
         locs: HashMap::new(),
         skip: 0,

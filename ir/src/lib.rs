@@ -430,6 +430,12 @@ pub struct Program {
     pub enums: Vec<Enum>,
 }
 
+/// Deepest operand stack `Program::verify` accepts in one function. Real
+/// programs stay far below. The bound keeps the `u32` depth arithmetic (at
+/// most 65535 more per op) and the runtime's stack reservations from
+/// overflowing, whatever a hand-written IR file contains.
+pub const MAX_OPERAND_DEPTH: u32 = 1 << 20;
+
 impl Program {
     pub fn function(&self, name: &str) -> Option<(u32, &Function)> {
         self.functions
@@ -550,6 +556,12 @@ impl Program {
             let ok = x.effect.split_once('.').is_some_and(|(k, n)| KINDS.contains(&k) && n == x.name);
             if !ok {
                 return Err(format!("IR verify: extern `{}` has effect `{}`; expected `<kind>.{}`", x.name, x.effect, x.name));
+            }
+        }
+        // Field indices and variant tags have 16 bits.
+        for (name, n) in self.records.iter().map(|r| (&r.name, r.fields.len())).chain(self.enums.iter().map(|e| (&e.name, e.variants.len()))) {
+            if n > u16::MAX as usize {
+                return Err(format!("IR verify: type `{name}` has {n} parts, the limit is {}", u16::MAX));
             }
         }
         // Declared effects of functions must be well-formed requests.
@@ -686,6 +698,9 @@ impl Program {
                 // Re-executing ops (await, race, timeout, builtins that block) keep
                 // their operands while suspended: the peak includes them.
                 max = max.max(d.max(nd));
+                if max > MAX_OPERAND_DEPTH {
+                    return Err(err(pc, format!("operand stack deeper than {MAX_OPERAND_DEPTH}")));
+                }
                 match op {
                     Op::Ret | Op::Trap => {}
                     Op::Jump(t) => work.push((target(t)?, nd)),

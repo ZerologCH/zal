@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.4.1 — 2026-12-22
+
+Security fixes. Update if you use a native backend (`--backend cranelift` or
+`x64`, `zal build`, `Vm::set_native`), or if your host keeps one `Vm` for
+several runs. The IR format is unchanged. See SECURITY.md, "Advisories".
+
+Breaking for source that compiled before:
+
+- Records and enums can no longer be named like a built-in type (`Int`, `Bool`,
+  `Str`, `Unit`, `Dur`, `List`, `Map`, `Option`, `Result`, `Task`, `Secret`,
+  `Never`). Rename the type.
+- A branch that does not return no longer makes the parts of a container fit
+  any type: in `if c { Some({ return 1 }) } else { Some(2) }` the payload is an
+  `Int`. Programs that used it as another type were wrong and are refused.
+- More than 65535 elements, fields, variants or arguments, or more than 65534
+  locals in one function, are errors.
+
+Fixed:
+
+- The IR verifier rejects functions whose operand stack is deeper than 2^20
+  (`MAX_OPERAND_DEPTH`). A crafted `.zir.json` file could make the native stack
+  reservation wrap to 0.
+- The native dispatcher and runtime hold no Rust reference across machine
+  code, which may move the stack buffer.
+- The layout probe of the native backends reads pointers as pointers, not as
+  integers.
+- Host answers and run arguments are checked against their declared type, in
+  depth, for every backend; a wrong type traps the run. Machine code relies on
+  declared types.
+- The compiler and the IR verifier refuse more than 65535 elements, fields,
+  variants, arguments or locals instead of cutting the count to 16 bits.
+- The Cranelift JIT no longer uses the checker's static types to skip tag
+  checks. Every value's tag is read at run time before its payload is used,
+  copied or dropped, so a gap in the type checker cannot become a memory error.
+  This costs some speed.
+- Checker: code that does not return fits any type only as a whole, not inside
+  `Some`, `Ok`, tuples and other containers; instances of generic functions are
+  found by their types, not by the types' text.
+- `JitCode` (Cranelift backend) is no longer `Send`: it owns constants with
+  plain reference counts.
+- x64: the result of `+`, `-` and `*` counts as an Int only when both operands
+  are known to be. Chained `Dur` arithmetic could give a wrong result.
+- `JsonlHost`: a late answer to a cancelled call no longer breaks the handshake
+  of the next durable run.
+- A `Vm` used again after a trapped run starts clean: calls, timers and waiting
+  calls of the old run are cancelled, and `max_tool_calls` counts one run.
+  `stats` and `output` still add up over runs.
+
 ## 0.4.0 — unreleased (0.4.0-dev)
 
 Generics and closures in user code, nested budgets with step, retry, token
