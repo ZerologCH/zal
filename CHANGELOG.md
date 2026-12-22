@@ -37,6 +37,9 @@ Fixed:
 - Checker: code that does not return fits any type only as a whole, not inside
   `Some`, `Ok`, tuples and other containers; instances of generic functions are
   found by their types, not by the types' text.
+- Tasks started by machine code (`spawn`, `parallel`) are charged to the
+  budgets of their parent. On the Cranelift JIT and in executables they escaped
+  `budget(..)` scopes and the host's caps on steps, tool calls, tokens and cost.
 - `JitCode` (Cranelift backend) is no longer `Send`: it owns constants with
   plain reference counts.
 - x64: the result of `+`, `-` and `*` counts as an Int only when both operands
@@ -46,6 +49,24 @@ Fixed:
 - A `Vm` used again after a trapped run starts clean: calls, timers and waiting
   calls of the old run are cancelled, and `max_tool_calls` counts one run.
   `stats` and `output` still add up over runs.
+- The time limit of a run holds for programs that only start and await short
+  tasks; the clock was read only inside longer turns.
+- With an allocation guard (`Vm::set_alloc_guard`) every function runs
+  interpreted; machine code did not ask the guard.
+- `range(n)` without memory for `n` elements traps instead of panicking or
+  aborting.
+- The CLI and executables from `zal build` run programs on a 4 GiB stack
+  (reserved, not touched); only far deeper nested values than before still
+  end the process.
+
+Known limits for embedders:
+
+- `Vm::set_native` is a safe function although it runs the machine code it is
+  given. The caller must pass a table that was compiled from the same program
+  and keep the code alive as long as the `Vm`. It will become `unsafe`.
+- Dropping, comparing and printing a value recurse once per nesting level. Run
+  a `Vm` for programs you do not trust on a thread with a large stack and with
+  a memory limit.
 
 ## 0.4.0 — unreleased (0.4.0-dev)
 
@@ -133,7 +154,7 @@ namespace; IR stays v1 unless 0.2 features are used).
 - Agent eval v2 (tests/agent-eval): 28 tasks in six categories with reference
   solutions, cases, crash/resume runs and secret-leak checks; `run_eval.py
   verify` (offline, VM + Cranelift) and `run_eval.py run` (OpenAI-compatible,
-  Anthropic, Gemini; pass@1 and repair@2). Reference verification: 28/28 tasks,
+  Anthropic, Gemini; pass  1 and repair  2). Reference verification: 28/28 tasks,
   144/144 case runs; no model results yet.
 - Tests: golden module diagnostics with hints, VM vs Cranelift differential
   runs of a four-module program with crash/resume and a `Secret<Str>` across

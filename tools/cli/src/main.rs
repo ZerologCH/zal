@@ -566,6 +566,9 @@ fn bench(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// Stack of the thread the CLI runs programs on.
+const MAIN_STACK_BYTES: usize = 4 << 30;
+
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("lsp") {
         let stdin = std::io::stdin();
@@ -578,7 +581,16 @@ fn main() -> ExitCode {
             }
         };
     }
-    match main_inner() {
+    // Dropping, comparing and printing a value recurse once per nesting level.
+    // A large stack (reserved, not touched) holds what a program can build in
+    // ordinary memory; a deeper value still ends the process.
+    let run = std::thread::Builder::new().stack_size(MAIN_STACK_BYTES).spawn(main_inner);
+    let r = match run.map(|h| h.join()) {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return ExitCode::from(101),
+        Err(e) => Err(format!("cannot start the main thread: {e}")),
+    };
+    match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.is_empty() {

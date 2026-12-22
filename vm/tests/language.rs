@@ -856,6 +856,40 @@ fn code_that_returns_does_not_loosen_a_type() {
 }
 
 #[test]
+fn short_tasks_cannot_escape_the_time_limit() {
+    // Every turn ends before the slice limit, where the clock was read.
+    let src = "module t\nfn id(n: Int) -> Int { n + 1 }\nworkflow w(n: Int) -> Int budget { timeout: 50ms } { let mut i = 0\n while i < n { i = await spawn id(i) }\n i }";
+    let p = compile(src);
+    let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
+    let e = vm.run("w", vec![Value::Int(1 << 40)]).unwrap_err().msg;
+    assert!(e.contains("budget exceeded: timeout"), "{e}");
+}
+
+#[test]
+fn range_without_memory_traps() {
+    let src = "module t\nfn f(n: Int) -> Int { len(range(n)) }";
+    for n in [i64::MAX, 1 << 60] {
+        let e = run(src, "f", vec![Value::Int(n)], MockHost::default(), &[]).unwrap_err();
+        assert!(e.contains("out of memory"), "{e}");
+    }
+    assert_eq!(int(&run(src, "f", vec![Value::Int(1000)], MockHost::default(), &[]).unwrap()), 1000);
+    assert_eq!(int(&run(src, "f", vec![Value::Int(-1)], MockHost::default(), &[]).unwrap()), 0);
+}
+
+#[test]
+fn an_allocation_guard_holds_on_every_backend() {
+    let src = "module t\nfn r(n: Int) -> Int { len(range(n)) }\nfn c(n: Int) -> Int { let mut s = \"0123456789abcdef\"\n for i in range(n) { s = s + s }\n len(s) }\nfn s(n: Int) -> Int { len(str(range(n))) }";
+    let p = compile(src);
+    for (f, small, big) in [("r", 10, 100_000), ("c", 2, 20), ("s", 10, 30_000)] {
+        let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
+        vm.set_alloc_guard(|n| n < 100_000);
+        assert!(vm.run(f, vec![Value::Int(small)]).is_ok(), "{f}");
+        let e = vm.run(f, vec![Value::Int(big)]).unwrap_err().msg;
+        assert!(e.contains("out of memory"), "{f}: {e}");
+    }
+}
+
+#[test]
 fn built_in_type_names_are_reserved() {
     for decl in ["type Int = { a: Str }", "enum Str { A }", "struct List<T> { a: T }", "enum Option<T> { A(T) }", "type Never = { a: Int }"] {
         let e = format!("{:?}", zal_compiler::compile_source(&format!("module t\n{decl}\nfn f() -> Unit {{ }}"), "t.zal").unwrap_err());

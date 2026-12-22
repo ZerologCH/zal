@@ -109,8 +109,18 @@ safe code in `vm/src/budget.rs` and the scheduler.
 We found these by reading the code. We have not executed them and know of no
 case where they were used.
 
-**The default backend `vm`** is not affected in practice: it reads value tags at
-run time and reserves the stack correctly.
+**Limits that did not hold** (confirmed by running programs):
+
+4. With the Cranelift JIT and in Cranelift executables, tasks started with
+   `spawn` or `parallel` were not charged to the enclosing budgets. A program
+   could exceed `budget(..)` limits and the host's caps on steps, tool calls,
+   tokens and cost. Capabilities were still checked for every call.
+5. On every backend, including `vm`, a program that only starts and awaits short
+   tasks could run past its time limit.
+
+**The default backend `vm`** is not affected by 1 to 4 in practice: it reads value
+tags at run time, reserves the stack correctly and charges every task. It is
+affected by 5.
 
 **What to do:** update to 0.4.1 and rebuild executables made with `zal build`.
 Until then, use the `vm` backend for source, IR files and hosts you do not

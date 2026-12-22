@@ -573,3 +573,46 @@ workflow w() -> Int requires tool.ask, tool.ping {
     assert_eq!(vm.stats.replayed, 2);
     assert_eq!(vm.host.log, ["ping", "ask"], "replayed steps did not run again");
 }
+
+#[test]
+fn spawned_and_parallel_work_is_charged_to_the_scope() {
+    // Regression (0.4 on Cranelift): a fiber spawned by native code did not
+    // inherit its parent's budget meters, so `parallel` inside a scope ran
+    // past the scope's token and tool-call limits.
+    let src = r#"
+module t
+extern tool ask(q: Str) -> Str
+task fan() -> Int requires tool.ask {
+    match budget(max_tokens: 100) { parallel { ask("a"), ask("b"), ask("c") } } {
+        Ok(_) => 1,
+        Err(e) => match e {
+            BudgetError.Tokens => -4,
+            _ => -9,
+        },
+    }
+}
+task fan_calls() -> Int requires tool.ask {
+    let r = budget(max_tool_calls: 2) {
+        let t = spawn { ask("x") }
+        let u = spawn { ask("y") }
+        let v = spawn { ask("z") }
+        await t
+        await u
+        await v
+        0
+    }
+    match r {
+        Ok(_) => 1,
+        Err(e) => match e {
+            BudgetError.ToolCalls => -2,
+            _ => -9,
+        },
+    }
+}
+"#;
+    let p = compile(src);
+    let mut vm = Vm::new(&p, budget_host(), grants(&["tool.ask"]));
+    assert_eq!(int(&vm.run("fan", vec![]).unwrap()), -4, "3 x 40 tokens > 100");
+    let mut vm = Vm::new(&p, budget_host(), grants(&["tool.ask"]));
+    assert_eq!(int(&vm.run("fan_calls", vec![]).unwrap()), -2, "3 calls > 2");
+}

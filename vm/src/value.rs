@@ -416,6 +416,16 @@ pub fn conforms(v: &Value, ty: &Ty, p: &Program) -> bool {
     true
 }
 
+/// `[0, 1, .., k - 1]`, or None when there is no memory for it: the length is
+/// the program's data and must not panic or abort.
+pub(crate) fn int_range(k: i64) -> Option<Vec<Value>> {
+    let n = usize::try_from(k.max(0)).ok()?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.extend((0..k.max(0)).map(Value::Int));
+    Some(v)
+}
+
 fn short(j: &J) -> String {
     let s = j.to_string();
     if s.chars().count() > 60 {

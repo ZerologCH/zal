@@ -480,6 +480,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
     /// Install a hook asked before allocations sized by program data; it
     /// gets the byte count and returns false to trap instead of allocating.
+    /// Machine code does not ask, so with a guard every function runs
+    /// interpreted.
     pub fn set_alloc_guard(&mut self, f: fn(usize) -> bool) {
         self.alloc_ok = Some(f);
     }
@@ -628,6 +630,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     return Ok(self.fibers[root as usize].result.take().unwrap_or(Value::Unit));
                 }
                 turns += 1;
+                // A turn is shorter than a slice when fibers keep blocking or
+                // finishing, so the check at the slice limit may never come.
+                if turns % 64 == 0 {
+                    self.check_deadline()?;
+                }
                 if !self.calls.is_empty() && self.ready.len() > 64 && turns % 64 == 0 {
                     let now = Instant::now();
                     self.deliver(now)?;
@@ -1060,7 +1067,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     fn exec_inner(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops_out: &mut u64) -> Result<Step, RunError> {
         let mut ops: u64 = 0;
         let mut slice = 0;
-        let r = if self.native.is_empty() {
+        let r = if self.native.is_empty() || self.alloc_ok.is_some() {
             self.exec_loop::<MODE_INTERP>(fid, stack, frames, &mut ops, &mut slice)
         } else {
             self.exec_mixed(fid, stack, frames, &mut ops, &mut slice)
@@ -1244,6 +1251,12 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 self.fibers[fid as usize].children.push(c);
                 if self.durable.is_some() {
                     self.durable_spawn(fid, c);
+                }
+                // Same as the interpreter: the child charges every budget
+                // scope of its parent.
+                if !self.fibers[fid as usize].meters.is_empty() {
+                    let ms = self.fibers[fid as usize].meters.clone();
+                    self.fibers[c as usize].meters = ms;
                 }
                 stack.push(Value::Task(c));
                 Some(native::ZAL_NEXT)
@@ -2306,7 +2319,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if !self.alloc_allowed((k.max(0) as u64).saturating_mul(std::mem::size_of::<Value>() as u64).min(usize::MAX as u64) as usize) {
                     fail!("out of memory: range({k}) exceeds the run's memory limit");
                 }
-                stack.push(Value::List(Rc::new((0..k.max(0)).map(Value::Int).collect())));
+                let Some(v) = value::int_range(k) else { fail!("out of memory: range({k})") };
+                stack.push(Value::List(Rc::new(v)));
             }
             Builtin::MapNew => stack.push(Value::Map(Rc::new(value::ZMap::default()))),
             Builtin::MapWithCapacity => {

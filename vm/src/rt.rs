@@ -781,7 +781,9 @@ pub(crate) unsafe fn builtin(ctx: *mut ZalCtx, code: u32, argc: u32) -> u32 {
         }
         B::Range => {
             let Value::Int(k) = *top(c, 0) else { unreachable!() };
-            top(c, 0).write(Value::List(Rc::new((0..k.max(0)).map(Value::Int).collect())));
+            // No memory: the interpreter's path reports it.
+            let Some(v) = crate::value::int_range(k) else { return 2 };
+            top(c, 0).write(Value::List(Rc::new(v)));
         }
         B::MapNew => push(c, Value::Map(Rc::new(crate::value::ZMap::default()))),
         B::MapWithCapacity => {
