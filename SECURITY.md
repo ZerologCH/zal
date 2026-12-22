@@ -16,7 +16,10 @@
 6. **No shared mutable state between fibers** by construction (§7 of SPEC).
 7. **Resource limits.** Budgets bound wall time, in-flight host calls, call
    count and (0.4) steps, retries, tokens and cost; call depth is capped at
-   10 000 frames; integer overflow traps.
+   10 000 frames; integer overflow traps. Time limits are checked at least every
+   512 loop steps or calls and every 64 scheduler turns; a single built-in or a
+   synchronous host call is not interrupted. Hosts can add their own limits:
+   `set_time_limit`, `set_interrupt` and `set_alloc_guard`.
 8. **Secrets (since 0.2).** A secret enters a run only through an
    `extern secret name() -> Secret<T>`, i.e. with the effect `secret.name`,
    which the broker must grant (preflight and per call; no policy, no secret).
@@ -57,8 +60,10 @@
     statically wider inner literal is a compile error. Token and cost usage
     comes from the host; negative or malformed usage is a host failure (fail
     closed), arithmetic is integer and saturating. Broker caps bound every
-    budget key. Journaled checkpoints carry their body's usage, so a resume
-    cannot reset spending by replaying.
+    budget key. Journaled checkpoints carry their body's usage: a resume charges
+    a replayed checkpoint to the enclosing scopes again. The run-wide
+    `max_tool_calls` is not part of that; it counts the calls of the current
+    process and starts at zero after a resume.
 
 ## Unsafe code
 
@@ -85,11 +90,16 @@ safe code in `vm/src/budget.rs` and the scheduler.
 
 ## Advisories
 
-### 2026-12-22: memory safety of the native backends (fixed in 0.4.1)
+### 2026-12-22: memory safety of the native backends, limits (fixed in 0.4.1)
 
-**Affected:** 0.1.0 up to and including 0.4.0-dev, with a native backend:
-`--backend cranelift` or `--backend x64`, executables made with
-`zal build --backend ..`, and Rust hosts that call `Vm::set_native`.
+**Affected:**
+
+- 1 to 3: 0.1.0 up to and including 0.4.0-dev with a native backend:
+  `--backend cranelift` or `--backend x64`, executables made with
+  `zal build --backend ..`, and Rust hosts that call `Vm::set_native`.
+- 4: 0.4.0-dev with a native backend.
+- 5 and 6: 0.1.0 up to and including 0.4.0-dev on every backend, including `vm`
+  (the allocation guard in 6 only with a native backend).
 
 **What can happen:**
 
@@ -111,22 +121,26 @@ case where they were used.
 
 **Limits that did not hold** (confirmed by running programs):
 
-4. With the Cranelift JIT and in Cranelift executables, tasks started with
-   `spawn` or `parallel` were not charged to the enclosing budgets. A program
-   could exceed `budget(..)` limits and the host's caps on steps, tool calls,
-   tokens and cost. Capabilities were still checked for every call.
-5. On every backend, including `vm`, a program that only starts and awaits short
-   tasks could run past its time limit.
+4. Tasks started with `spawn`, `parallel` and similar blocks were not charged to
+   the enclosing budgets. A program could exceed the limits of `budget(..)`
+   scopes (Cranelift) and the host's caps on steps, retries, tokens and cost
+   (Cranelift and x64). The host's cap on tool calls still held, and
+   capabilities were still checked for every call.
+5. A program that only starts and awaits short tasks could run past its time
+   limit. `timeout(d)` and `budget(timeout: ..)` did not stop a computing body.
+6. A native backend did not ask the allocation guard of the host. `range(n)`
+   with a huge `n` and very deeply nested values could end the process on every
+   backend.
 
 **The default backend `vm`** is not affected by 1 to 4 in practice: it reads value
-tags at run time, reserves the stack correctly and charges every task. It is
-affected by 5.
+tags at run time, reserves the stack correctly and charges every task.
 
 **What to do:** update to 0.4.1 and rebuild executables made with `zal build`.
 Until then, use the `vm` backend for source, IR files and hosts you do not
-trust. From 0.4.1 on, the JIT reads every value's tag at run time and does not
-depend on the type checker for memory safety. Some source is refused that
-compiled before, see CHANGELOG.md.
+trust, and limit time and memory from outside the process. From 0.4.1 on, the
+JIT reads every value's tag at run time and does not depend on the type checker
+for memory safety. Some source is refused that compiled before, see
+CHANGELOG.md.
 
 0.4.1 also fixes undefined behaviour in the native dispatcher and in the layout
 probe of the native backends; we know of no program that turns it into a fault.

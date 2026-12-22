@@ -633,6 +633,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 // A turn is shorter than a slice when fibers keep blocking or
                 // finishing, so the check at the slice limit may never come.
                 if turns % 64 == 0 {
+                    self.fire_due_timers();
                     self.check_deadline()?;
                 }
                 if !self.calls.is_empty() && self.ready.len() > 64 && turns % 64 == 0 {
@@ -721,6 +722,15 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             return Ok(());
         }
         trap(format!("host failure in `{}`: the returned value does not have the declared type `{}`", e.name, e.ret))
+    }
+
+    /// `fire_timers` for places that run often: `timeout`, `sleep` and scope
+    /// deadlines must fire while other fibers compute, not only when all wait.
+    #[inline]
+    fn fire_due_timers(&mut self) {
+        if !self.timers.is_empty() {
+            self.fire_timers();
+        }
     }
 
     fn fire_timers(&mut self) {
@@ -1404,6 +1414,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             s.err = Some(RunError { msg: m, trace: vec![] });
             return ZAL_EXIT_TRAP;
         }
+        vm.fire_due_timers();
         if !vm.ready.is_empty() {
             vm.fibers[s.fid as usize].state = State::Ready;
             vm.ready.push_back(s.fid);
@@ -1547,6 +1558,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     if let Some(m) = self.interrupted() {
                         fail!("{m}");
                     }
+                    self.fire_due_timers();
                     if !self.ready.is_empty() {
                         // Fair preemption so one busy loop cannot starve sibling tasks.
                         save!();

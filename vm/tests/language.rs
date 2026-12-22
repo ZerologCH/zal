@@ -866,6 +866,30 @@ fn short_tasks_cannot_escape_the_time_limit() {
 }
 
 #[test]
+fn timeouts_fire_while_other_code_computes() {
+    let src = r#"
+module t
+fn spin(n: Int) -> Int { let mut i = 0
+  while i < n { i = i + 1 }
+  i }
+fn id(n: Int) -> Int { n + 1 }
+fn chain(n: Int) -> Int { let mut i = 0
+  while i < n { i = await spawn id(i) }
+  i }
+fn compute(n: Int) -> Int { match timeout(20ms) { spin(n) } { Some(_) => 1, None => 0 } }
+fn tasks(n: Int) -> Int { match timeout(20ms) { chain(n) } { Some(_) => 1, None => 0 } }
+"#;
+    let p = compile(src);
+    for f in ["compute", "tasks"] {
+        let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
+        // Only a safety net: the timeout has to end the work long before.
+        vm.set_time_limit(Duration::from_secs(60));
+        assert_eq!(int(&vm.run(f, vec![Value::Int(1 << 50)]).unwrap()), 0, "{f}");
+        assert_eq!(int(&vm.run(f, vec![Value::Int(10)]).unwrap()), 1, "{f}");
+    }
+}
+
+#[test]
 fn range_without_memory_traps() {
     let src = "module t\nfn f(n: Int) -> Int { len(range(n)) }";
     for n in [i64::MAX, 1 << 60] {

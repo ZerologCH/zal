@@ -2,9 +2,9 @@
 
 ## 0.4.1 — 2026-12-22
 
-Security fixes. Update if you use a native backend (`--backend cranelift` or
-`x64`, `zal build`, `Vm::set_native`), or if your host keeps one `Vm` for
-several runs. The IR format is unchanged. See SECURITY.md, "Advisories".
+Security fixes. Everybody should update: time limits could be exceeded on every
+backend. It is urgent if you use a native backend (`--backend cranelift` or
+`x64`, `zal build`, `Vm::set_native`) or keep one `Vm` for several runs. The IR format is unchanged. See SECURITY.md, "Advisories".
 
 Breaking for source that compiled before:
 
@@ -38,8 +38,8 @@ Fixed:
   `Some`, `Ok`, tuples and other containers; instances of generic functions are
   found by their types, not by the types' text.
 - Tasks started by machine code (`spawn`, `parallel`) are charged to the
-  budgets of their parent. On the Cranelift JIT and in executables they escaped
-  `budget(..)` scopes and the host's caps on steps, tool calls, tokens and cost.
+  budgets of their parent. With a native backend they escaped `budget(..)`
+  scopes and the host's caps on steps, retries, tokens and cost.
 - `JitCode` (Cranelift backend) is no longer `Send`: it owns constants with
   plain reference counts.
 - x64: the result of `+`, `-` and `*` counts as an Int only when both operands
@@ -51,11 +51,14 @@ Fixed:
   `stats` and `output` still add up over runs.
 - The time limit of a run holds for programs that only start and await short
   tasks; the clock was read only inside longer turns.
+- `timeout(d)`, `budget(timeout: ..)` and `sleep` fire while other code
+  computes. They waited until every task was blocked, so a computing body ran
+  past its limit.
 - With an allocation guard (`Vm::set_alloc_guard`) every function runs
   interpreted; machine code did not ask the guard.
 - `range(n)` without memory for `n` elements traps instead of panicking or
   aborting.
-- The CLI and executables from `zal build` run programs on a 4 GiB stack
+- The CLI and executables from `zal build` run programs on a stack of up to 4 GiB
   (reserved, not touched); only far deeper nested values than before still
   end the process.
 
@@ -154,7 +157,7 @@ namespace; IR stays v1 unless 0.2 features are used).
 - Agent eval v2 (tests/agent-eval): 28 tasks in six categories with reference
   solutions, cases, crash/resume runs and secret-leak checks; `run_eval.py
   verify` (offline, VM + Cranelift) and `run_eval.py run` (OpenAI-compatible,
-  Anthropic, Gemini; pass  1 and repair  2). Reference verification: 28/28 tasks,
+  Anthropic, Gemini; pass@1 and repair@2). Reference verification: 28/28 tasks,
   144/144 case runs; no model results yet.
 - Tests: golden module diagnostics with hints, VM vs Cranelift differential
   runs of a four-module program with crash/resume and a `Secret<Str>` across

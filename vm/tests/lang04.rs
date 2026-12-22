@@ -616,3 +616,13 @@ task fan_calls() -> Int requires tool.ask {
     let mut vm = Vm::new(&p, budget_host(), grants(&["tool.ask"]));
     assert_eq!(int(&vm.run("fan_calls", vec![]).unwrap()), -2, "3 calls > 2");
 }
+
+#[test]
+fn a_scope_timeout_stops_computation() {
+    let src = "module t\nfn spin(n: Int) -> Int { let mut i = 0\n while i < n { i = i + 1 }\n i }\nfn f(n: Int) -> Int { match budget(timeout: 20ms) { spin(n) } { Ok(_) => 1, Err(e) => match e { BudgetError.Timeout => 0, _ => 9 } } }";
+    let p = compile(src);
+    let mut vm = Vm::new(&p, MockHost::default(), grants(&[]));
+    vm.set_time_limit(Duration::from_secs(60));
+    assert_eq!(int(&vm.run("f", vec![Value::Int(1 << 50)]).unwrap()), 0);
+    assert_eq!(int(&vm.run("f", vec![Value::Int(10)]).unwrap()), 1);
+}

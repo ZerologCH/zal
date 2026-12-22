@@ -127,12 +127,14 @@ fn real_main(argv: Vec<String>) -> c_int {
 pub unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     let args: Vec<String> = (1..argc.max(0) as usize).map(|i| CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned()).collect();
     // As in the CLI: dropping and comparing values recurse per nesting level.
-    match std::thread::Builder::new().stack_size(4 << 30).spawn(move || real_main(args)).map(|h| h.join()) {
-        Ok(Ok(code)) => code,
-        Ok(Err(_)) => 101,
-        Err(e) => {
-            eprintln!("cannot start the main thread: {e}");
-            1
-        }
+    let sizes: [usize; 4] = [4 << 30, 1 << 30, 256 << 20, 64 << 20];
+    let thread = sizes.iter().find_map(|&n| {
+        let args = args.clone();
+        std::thread::Builder::new().stack_size(n).spawn(move || real_main(args)).ok()
+    });
+    match thread.map(|h| h.join()) {
+        Some(Ok(code)) => code,
+        Some(Err(_)) => 101,
+        None => real_main(args),
     }
 }
