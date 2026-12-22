@@ -109,7 +109,8 @@ safe code in `vm/src/budget.rs` and the scheduler.
 We found these by reading the code. We have not executed them and know of no
 case where they were used.
 
-**Not affected by any of them:** the default backend `vm`.
+**The default backend `vm`** is not affected in practice: it reads value tags at
+run time and reserves the stack correctly.
 
 **What to do:** update to 0.4.1 and rebuild executables made with `zal build`.
 Until then, use the `vm` backend for source, IR files and hosts you do not

@@ -27,8 +27,7 @@ Fixed:
 - The layout probe of the native backends reads pointers as pointers, not as
   integers.
 - Host answers and run arguments are checked against their declared type, in
-  depth, for every backend; a wrong type traps the run. Machine code relies on
-  declared types.
+  depth, for every backend; a wrong type traps the run.
 - The compiler and the IR verifier refuse more than 65535 elements, fields,
   variants, arguments or locals instead of cutting the count to 16 bits.
 - The Cranelift JIT no longer uses the checker's static types to skip tag
