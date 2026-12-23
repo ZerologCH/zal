@@ -62,6 +62,17 @@ Fixed:
   (reserved, not touched); only far deeper nested values than before still
   end the process.
 
+Known limits, open in 0.4.1 (details in SECURITY.md, "Known limits"):
+
+- The host's cap on retries has no effect unless the program names `max_retries`.
+- After a resume, the host's caps can start at zero.
+- The step cap does not stop tasks that only start further tasks; the time limit
+  does.
+- A malformed IR file can make the native backends panic while they compile it.
+- Compiling very large declarations and functions can take minutes.
+- A host cap of 0 parallel calls can wait forever, and `Vm::set_time_limit` panics
+  on a duration too large for the clock.
+
 Known limits for embedders:
 
 - `Vm::set_native` is a safe function although it runs the machine code it is
@@ -108,7 +119,8 @@ compile and run unchanged, with identical IR.
   compile errors with fix hints. Workflow budgets and broker caps accept the
   new keys. Hosts report tokens and integer micro-unit cost per call (JSONL
   `"usage"`, `Host::usage`, mock `"usage"`). Checkpoints journal their body's
-  usage and replay charges it again, so accounting survives crash and resume.
+  usage and replay charges it again, so accounting survives crash and resume in
+  programs that use these budgets.
   New IR v3 (`BudgetSpawn`, `BudgetAwait`, `RetryTick`, new `Budget` fields);
   VM and Cranelift count steps identically (`Stats::steps`).
 - `zal fmt` and `zal lsp`: type parameters, function types, closures,

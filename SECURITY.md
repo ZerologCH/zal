@@ -15,7 +15,8 @@
    testable and replayable.
 6. **No shared mutable state between fibers** by construction (§7 of SPEC).
 7. **Resource limits.** Budgets bound wall time, in-flight host calls, call
-   count and (0.4) steps, retries, tokens and cost; call depth is capped at
+   count and (0.4) steps, retries, tokens and cost, with the gaps listed under
+   "Known limits"; call depth is capped at
    10 000 frames; integer overflow traps. Time limits are checked at least every
    512 loop steps or calls and every 64 scheduler turns; a single built-in or a
    synchronous host call is not interrupted. Hosts can add their own limits:
@@ -59,11 +60,47 @@
     is charged to every enclosing scope and the workflow budget, and a
     statically wider inner literal is a compile error. Token and cost usage
     comes from the host; negative or malformed usage is a host failure (fail
-    closed), arithmetic is integer and saturating. Broker caps bound every
-    budget key. Journaled checkpoints carry their body's usage: a resume charges
-    a replayed checkpoint to the enclosing scopes again. The run-wide
+    closed), arithmetic is integer and saturating. Broker caps bound the budget
+    keys, except where "Known limits" says otherwise. In programs that use 0.4
+    budgets, journaled checkpoints carry their body's usage: a resume charges a
+    replayed checkpoint to the enclosing scopes again. The run-wide
     `max_tool_calls` is not part of that; it counts the calls of the current
     process and starts at zero after a resume.
+
+## Known limits
+
+These gaps are open in 0.4.1. We confirmed them by running programs on x86-64
+Linux with the `vm`, Cranelift and x64 backends, unless a point says otherwise.
+We plan to fix them in the next version.
+
+- **The host's cap on retries has no effect unless the program itself names
+  `max_retries`.** With the policy cap alone, `retry(..)` runs without that limit
+  and without a warning.
+- **After a resume, the host's caps on steps, tokens, cost and retries start at
+  zero**, unless the program itself uses 0.4 budgets. The cap on tool calls
+  starts at zero after a resume in every program. Hosts that need a limit over
+  several resumes must count themselves.
+- **The step cap does not stop tasks that only start further tasks.** Steps are
+  calls and taken backward jumps. Starting or awaiting a task is not a step, and
+  a built-in counts as nothing, however much it does. The number of tasks has no
+  limit of its own. The time limit stops such a program; its memory use can
+  grow until then.
+- **A host cap of 0 parallel calls makes a program that calls a tool wait
+  forever.** Policy files refuse the value 0; this concerns Rust hosts that set
+  the cap directly. Leave out the grant instead.
+- **`Vm::set_time_limit` panics on a duration too large for the clock**, for
+  example `Duration::MAX`.
+- **A malformed `.zir.json` file can make the native backends panic while they
+  compile it.** This ends the process unless the host catches the panic. We know
+  of no memory error from this. Use the `vm` backend for IR files you do not
+  trust.
+- **Very large declarations and functions can take minutes to compile**, most of
+  all with Cranelift. No budget covers compiling. Limit its time and memory from
+  outside for source and IR files you do not trust.
+
+Always set a time limit. In our tests the time limit, and within one run the
+host's caps on tool calls, tokens and cost, held on all three backends when only
+the host set them. The cap on steps held for loops and calls.
 
 ## Unsafe code
 
@@ -131,7 +168,9 @@ x86-64 Linux, is named in each point; the rest was found by reading the code.
    (confirmed on 0.4.0-dev with Cranelift and x64). By the code, the same holds
    for the caps on retries, tokens and cost, and with Cranelift for `budget(..)`
    scopes. By the code, the host's cap on tool calls still held, and
-   capabilities were still checked for every call.
+   capabilities were still checked for every call. 0.4.1 charges tasks to their
+   parent's budgets. The host's cap on retries still has a gap, see "Known
+   limits".
 5. A program that only starts and awaits short tasks could run past its time
    limit, and `timeout(d)` did not stop a computing body (both confirmed on
    0.1.0, 0.2.0-dev, 0.3.0-dev and 0.4.0-dev with the `vm` backend). By the
@@ -147,8 +186,9 @@ tags at run time, reserves the stack correctly and charges every task.
 Until then, use the `vm` backend for source, IR files and hosts you do not
 trust, and limit time and memory from outside the process. From 0.4.1 on, the
 JIT reads every value's tag at run time and does not depend on the type checker
-for memory safety. Some source is refused that compiled before, see
-CHANGELOG.md.
+for memory safety. The `vm` backend stays the safer choice for IR files from
+someone you do not trust, see "Known limits". Some source is refused that
+compiled before, see CHANGELOG.md.
 
 0.4.1 also fixes undefined behaviour in the native dispatcher and in the layout
 probe of the native backends; we know of no program that turns it into a fault.

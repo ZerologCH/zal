@@ -274,8 +274,8 @@ Budgets are literal and apply to the run whose entry is the workflow:
 Since 0.4 a workflow budget may also limit `max_steps`, `max_retries`,
 `max_tokens` and `max_cost_micros` (below); crossing one traps the run like
 `max_tool_calls`. A broker's caps (`"caps": {"max_tokens": ..}` in a policy)
-are ceilings for every key. Budgets of nested workflows called from another
-workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
+are ceilings for the keys, with the gaps in SECURITY.md, "Known limits".
+Budgets of nested workflows called from another workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
 memory budgets are *reserved*.
 
 ### 8.1 Nested budget scopes (0.4)
