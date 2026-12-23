@@ -90,14 +90,15 @@ safe code in `vm/src/budget.rs` and the scheduler.
 
 ## Advisories
 
-### 2026-12-22: memory safety of the native backends, limits (fixed in 0.4.1)
+### 2026-12-23: memory safety of the native backends, limits (fixed in 0.4.1)
 
 **Affected:**
 
 - 1 to 3: 0.1.0 up to and including 0.4.0-dev with a native backend:
   `--backend cranelift` or `--backend x64`, executables made with
   `zal build --backend ..`, and Rust hosts that call `Vm::set_native`.
-- 4: 0.4.0-dev with a native backend.
+- 4: confirmed on 0.4.0-dev with the Cranelift and the x64 backend. Earlier
+  versions were not tested for this point; treat them as affected.
 - 5 and 6: 0.1.0 up to and including 0.4.0-dev on every backend, including `vm`
   (the allocation guard in 6 only with a native backend).
 
@@ -116,10 +117,14 @@ safe code in `vm/src/budget.rs` and the scheduler.
    extremely large declarations. The JIT relied on those types and could corrupt
    memory. This concerns source from someone you do not trust.
 
-We found these by reading the code. We have not executed them and know of no
-case where they were used.
+We found these by reading the code. On 0.1.0, 0.2.0-dev, 0.3.0-dev and 0.4.0-dev
+we checked with one example of each that such input is accepted, and that 0.4.1
+refuses it. We have not caused memory corruption with it and know of no case
+where it was used.
 
-**Limits that did not hold** (confirmed by running programs):
+**Limits that did not hold** (confirmed by running programs: 4 on 0.4.0-dev, 5 and
+the `range(n)` part of 6 on all four versions above with the `vm` backend; the
+rest of 6 was found by reading the code). All tests ran on x86-64 Linux:
 
 4. Tasks started with `spawn`, `parallel` and similar blocks were not charged to
    the enclosing budgets. A program could exceed the limits of `budget(..)`

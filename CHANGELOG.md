@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 — 2026-12-22
+## 0.4.1 — 2026-12-23
 
 Security fixes. Everybody should update: time limits could be exceeded on every
 backend. It is urgent if you use a native backend (`--backend cranelift` or
