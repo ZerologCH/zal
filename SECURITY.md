@@ -118,24 +118,27 @@ safe code in `vm/src/budget.rs` and the scheduler.
    memory. This concerns source from someone you do not trust.
 
 We found these by reading the code. On 0.1.0, 0.2.0-dev, 0.3.0-dev and 0.4.0-dev
-we checked with one example of each that such input is accepted, and that 0.4.1
-refuses it. We have not caused memory corruption with it and know of no case
+we checked with one example of each that the verifier, the type checker or the
+interpreter accepts such input, and that 0.4.1 refuses it. No native code ran in
+these checks. We have not caused memory corruption with it and know of no case
 where it was used.
 
-**Limits that did not hold** (confirmed by running programs: 4 on 0.4.0-dev, 5 and
-the `range(n)` part of 6 on all four versions above with the `vm` backend; the
-rest of 6 was found by reading the code). All tests ran on x86-64 Linux:
+**Limits that did not hold.** What we confirmed by running programs, all on
+x86-64 Linux, is named in each point; the rest was found by reading the code.
 
 4. Tasks started with `spawn`, `parallel` and similar blocks were not charged to
-   the enclosing budgets. A program could exceed the limits of `budget(..)`
-   scopes (Cranelift) and the host's caps on steps, retries, tokens and cost
-   (Cranelift and x64). The host's cap on tool calls still held, and
+   the enclosing budgets. A program could exceed the host's cap on steps
+   (confirmed on 0.4.0-dev with Cranelift and x64). By the code, the same holds
+   for the caps on retries, tokens and cost, and with Cranelift for `budget(..)`
+   scopes. By the code, the host's cap on tool calls still held, and
    capabilities were still checked for every call.
 5. A program that only starts and awaits short tasks could run past its time
-   limit. `timeout(d)` and `budget(timeout: ..)` did not stop a computing body.
+   limit, and `timeout(d)` did not stop a computing body (both confirmed on
+   0.1.0, 0.2.0-dev, 0.3.0-dev and 0.4.0-dev with the `vm` backend). By the
+   code, the same holds for `budget(timeout: ..)`.
 6. A native backend did not ask the allocation guard of the host. `range(n)`
-   with a huge `n` and very deeply nested values could end the process on every
-   backend.
+   with a huge `n` could end the process on every backend (confirmed on the same
+   four versions with the `vm` backend), and so could very deeply nested values.
 
 **The default backend `vm`** is not affected by 1 to 4 in practice: it reads value
 tags at run time, reserves the stack correctly and charges every task.
