@@ -157,15 +157,22 @@ extern tool fast(x: Int) -> Int
 extern tool slow(x: Int) -> Int
 task f() -> Int requires tool.fast, tool.slow { race { slow(1), fast(2) } }
 "#;
+    // The host sees the cancel itself. The time only has to tell a cancelled
+    // loser from one that was waited for, however loaded the machine is.
+    let loser = Duration::from_secs(60);
     let mut h = MockHost::default();
     h.tools.insert("fast".into(), MockTool { echo: true, ..tool(10) });
-    h.tools.insert("slow".into(), MockTool { echo: true, ..tool(500) });
-    // The time of the run, without compiling (the JIT compiles in `Vm::new`).
+    h.tools.insert("slow".into(), MockTool { echo: true, latency: loser, ..Default::default() });
     let p = compile(src);
-    let mut vm = Vm::new(&p, h, PolicyBroker::new(vec!["tool.*".into()]));
+    let mut vm = Vm::new(&p, CancelLog::new(h), PolicyBroker::new(vec!["tool.*".into()]));
     let t0 = Instant::now();
-    assert_eq!(int(&vm.run("f", vec![]).unwrap()), 2);
-    assert!(t0.elapsed() < Duration::from_millis(300), "loser was not cancelled");
+    let r = int(&vm.run("f", vec![]).unwrap());
+    let took = t0.elapsed();
+    // Reported, not judged: about 10 ms on an idle machine (--nocapture).
+    eprintln!("race: the run took {took:?}, the winner needs 10 ms");
+    assert_eq!(r, 2, "the first result wins (after {took:?})");
+    assert_eq!(vm.host.cancelled, ["slow"], "exactly the loser is cancelled (after {took:?})");
+    assert!(took < loser / 2, "the run waited {took:?} for a loser of {loser:?}");
 }
 
 #[test]
@@ -705,18 +712,29 @@ workflow good() -> Int requires tool.quick budget { max_parallel: 1 } {
 }
 
 /// A `MockHost` that records which calls were cancelled.
-struct CancelLog(MockHost, Vec<u64>);
+struct CancelLog {
+    host: MockHost,
+    names: std::collections::HashMap<u64, String>,
+    cancelled: Vec<String>,
+}
+
+impl CancelLog {
+    fn new(host: MockHost) -> Self {
+        CancelLog { host, names: Default::default(), cancelled: vec![] }
+    }
+}
 
 impl Host for CancelLog {
     fn call(&mut self, id: u64, ext: &zal_ir::Extern, args: Vec<Value>, prog: &zal_ir::Program) -> Reply {
-        self.0.call(id, ext, args, prog)
+        self.names.insert(id, ext.name.clone());
+        self.host.call(id, ext, args, prog)
     }
     fn poll(&mut self, until: Option<Instant>, prog: &zal_ir::Program) -> Vec<(u64, Result<Value, String>)> {
-        self.0.poll(until, prog)
+        self.host.poll(until, prog)
     }
     fn cancel(&mut self, id: u64) {
-        self.1.push(id);
-        self.0.cancel(id);
+        self.cancelled.push(self.names[&id].clone());
+        self.host.cancel(id);
     }
 }
 
@@ -741,11 +759,11 @@ workflow good() -> Int requires tool.slow budget { max_tool_calls: 2 } {
     // Never answers within the test, however loaded the machine is.
     h.tools.insert("hang".into(), MockTool { echo: true, ..tool(600_000) });
     h.tools.insert("slow".into(), MockTool { echo: true, ..tool(15) });
-    let mut vm = Vm::new(&p, CancelLog(h, vec![]), PolicyBroker::new(vec!["tool.*".into()]));
+    let mut vm = Vm::new(&p, CancelLog::new(h), PolicyBroker::new(vec!["tool.*".into()]));
     for round in 1..=3 {
         assert!(vm.run("bad", vec![]).is_err());
         assert_eq!(int(&vm.run("good", vec![]).unwrap()), 42);
-        assert_eq!(vm.host.1.len(), round, "one cancelled call per trapped run");
+        assert_eq!(vm.host.cancelled.len(), round, "one cancelled call per trapped run");
     }
 }
 
@@ -879,7 +897,9 @@ fn chain(n: Int) -> Int { let mut i = 0
 fn compute(n: Int) -> Int { match timeout(20ms) { spin(n) } { Some(_) => 1, None => 0 } }
 fn tasks(n: Int) -> Int { match timeout(20ms) { chain(n) } { Some(_) => 1, None => 0 } }
 "#;
-    let p = compile(src);
+    // Miri runs the ten short steps too slowly for 20 ms.
+    let limit = if cfg!(miri) { "5s" } else { "20ms" };
+    let p = compile(&src.replace("20ms", limit));
     for f in ["compute", "tasks"] {
         let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
         // Only a safety net: the timeout has to end the work long before.
