@@ -501,6 +501,129 @@ fn host_caps_tighten_token_budgets() {
     assert_eq!(vm.run("capped", vec![]).unwrap_err().msg, "budget exceeded: more than 10 tokens");
 }
 
+// ------------------------------- limits that only the host sets (ZAL 0.4.2)
+
+/// A program that names no limit itself, so it is IR v1 or v2.
+const PLAIN: &str = r#"
+module t
+extern tool ask(q: Str) -> Str
+extern tool flaky(x: Int) -> Result<Int, Str>
+fn again() -> Int { let t = spawn again()
+    await t }
+fn tasks(n: Int) -> Int { let mut i = 0
+    while i < n { let t = spawn one()
+        i = i + await t }
+    i }
+fn one() -> Int { 1 }
+task tries(n: Int) -> Result<Int, Str> requires tool.flaky { retry(n) { flaky(5) } }
+task steps3() -> Int requires tool.ask {
+    let a = checkpoint "s1" { len(ask("a")) + tasks(50) }
+    let b = checkpoint "s2" { len(ask("b")) + tasks(50) }
+    let c = checkpoint "s3" { len(ask("c")) + tasks(50) }
+    a + b + c
+}
+"#;
+
+#[test]
+fn a_host_step_cap_stops_a_task_that_only_starts_tasks() {
+    let p = compile(PLAIN);
+    let mut broker = grants(&[]);
+    broker.caps.max_steps = Some(1000);
+    let mut vm = Vm::new(&p, mock(&[]), broker);
+    vm.set_time_limit(Duration::from_secs(60));
+    assert_eq!(vm.run("again", vec![]).unwrap_err().msg, "budget exceeded: more than 1000 steps");
+    assert!(vm.stats.steps <= 1100, "{} steps before the cap held", vm.stats.steps);
+}
+
+#[test]
+fn a_started_task_is_one_step() {
+    let p = compile(PLAIN);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("tasks", vec![Value::Int(10)]).unwrap()), 10);
+    // Ten tasks and ten loop iterations.
+    assert_eq!(vm.stats.steps, 20);
+}
+
+#[test]
+fn a_host_retry_cap_is_refused_when_nothing_would_count_retries() {
+    let broker = || {
+        let mut b = grants(&["tool.flaky"]);
+        b.caps.max_retries = Some(1);
+        b
+    };
+    let host = || mock(&[("flaky", MockTool { echo: true, fail_first: 100, ..Default::default() })]);
+    let p = compile(PLAIN);
+    assert!(p.uncounted_retries);
+    assert_eq!(p.ir_version, 2, "the note does not change the IR version");
+    // Also after a round trip through an IR file.
+    let q = zal_ir::Program::from_json(&p.to_json()).unwrap();
+    for p in [&p, &q] {
+        let mut vm = Vm::new(p, host(), broker());
+        let e = vm.run("tries", vec![Value::Int(5)]).unwrap_err().msg;
+        assert!(e.contains("compiled without a retry counter"), "{e}");
+        assert!(vm.host.log.is_empty(), "nothing ran");
+    }
+    // A program that names `max_retries` counts, and the host's cap wins.
+    let src = "module t\nextern tool flaky(x: Int) -> Result<Int, Str>\n\
+               workflow w() -> Result<Int, Str> requires tool.flaky budget { max_retries: 50 } { retry(40) { flaky(5) } }";
+    let p = compile(src);
+    assert!(!p.uncounted_retries);
+    let mut vm = Vm::new(&p, host(), broker());
+    assert_eq!(vm.run("w", vec![]).unwrap_err().msg, "budget exceeded: more than 1 retries");
+    assert_eq!(vm.host.log.len(), 2, "the first attempt and one retry");
+    // Without `retry` there is nothing to count.
+    let p = compile("module t\nfn f() -> Int { 1 }");
+    assert_eq!(int(&Vm::new(&p, mock(&[]), broker()).run("f", vec![]).unwrap()), 1);
+}
+
+#[test]
+fn host_caps_count_what_ran_before_a_resume() {
+    let p = compile(PLAIN);
+    assert!(p.ir_version < 3);
+    // Each step asks for 40 tokens (cost 7) and takes more than 100 steps, so
+    // the third one crosses each limit below. The limit cuts the first run.
+    let run = |store: &InMemoryJournalStore, set: &dyn Fn(&mut zal_ir::Budget)| {
+        let mut b = grants(&["tool.ask"]);
+        set(&mut b.caps);
+        let mut vm = Vm::new(&p, mock(&[("ask", usage(40, 7))]), b);
+        vm.set_journal("r", Box::new(store.clone())).unwrap();
+        let r = vm.run("steps3", vec![]).map_err(|e| e.msg);
+        (r, vm.stats.replayed)
+    };
+    type Set = fn(&mut zal_ir::Budget);
+    let cases: &[(Set, &str)] = &[
+        (|b| b.max_tokens = Some(100), "budget exceeded: more than 100 tokens"),
+        (|b| b.max_cost_micros = Some(20), "budget exceeded: cost above 20 micro-units"),
+        (|b| b.max_tool_calls = Some(2), "budget exceeded: more than 2 tool calls"),
+        (|b| b.max_steps = Some(250), "budget exceeded: more than 250 steps"),
+    ];
+    for (set, want) in cases {
+        // Uninterrupted: the third step crosses the limit; two are journaled.
+        let store = InMemoryJournalStore::new();
+        let (r, _) = run(&store, set);
+        assert_eq!(r.unwrap_err(), *want);
+        // Resumed: the two steps count again, so the limit holds again.
+        let (r, replayed) = run(&store, set);
+        assert_eq!((r.unwrap_err().as_str(), replayed), (*want, 2));
+        // Without the cap the same journal finishes.
+        assert!(run(&store, &|_| {}).0.is_ok());
+    }
+}
+
+#[test]
+fn a_parallel_cap_of_zero_and_an_endless_time_limit_end_cleanly() {
+    let p = compile(PLAIN);
+    let mut broker = grants(&["tool.ask"]);
+    broker.caps.max_parallel = Some(0);
+    let mut vm = Vm::new(&p, mock(&[("ask", usage(1, 1))]), broker);
+    let e = vm.run("steps3", vec![]).unwrap_err().msg;
+    assert!(e.contains("`max_parallel` is 0"), "{e}");
+    // Code that calls nothing still runs.
+    assert_eq!(int(&vm.run("one", vec![]).unwrap()), 1);
+    vm.set_time_limit(Duration::MAX);
+    assert_eq!(int(&vm.run("one", vec![]).unwrap()), 1);
+}
+
 #[test]
 fn budget_diagnostics() {
     let cases: &[(&str, &str)] = &[

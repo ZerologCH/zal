@@ -415,7 +415,7 @@ workflow article(topic: Str) -> Result<Str, Str>
 - `budget(k: v, ..) { body }` returns `Result<T, BudgetError>`; `BudgetError`
   is `Timeout | Steps | ToolCalls | Retries | Tokens | Cost`. The body is its
   own scope like a `checkpoint` body (`return` and `?` leave the body).
-- Keys: `timeout` (duration), `max_steps` (calls + loop iterations),
+- Keys: `timeout` (duration), `max_steps` (calls + started tasks + loop iterations),
   `max_tool_calls`, `max_retries` (repeated `retry` attempts), `max_tokens`,
   `max_cost_micros` (integer, 1 USD = 1_000_000). `max_parallel` only on a
   workflow. The workflow `budget { }` accepts the new keys too; crossing one

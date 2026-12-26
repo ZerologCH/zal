@@ -286,7 +286,7 @@ fn func(name: &str, nparams: usize, locals: u16, code: Vec<Op>) -> Function {
 }
 
 fn program(consts: Vec<CV>, functions: Vec<Function>) -> Program {
-    Program { ir_version: 1, module: "test".into(), consts, functions, externs: vec![], records: vec![], enums: vec![] }
+    Program { ir_version: 1, module: "test".into(), consts, functions, externs: vec![], records: vec![], enums: vec![], uncounted_retries: false }
 }
 
 fn both(prog: &Program, fi: usize, args: &[Value]) {

@@ -187,6 +187,8 @@ pub struct Compiler {
     budget_stack: Vec<(ir::Budget, u32)>,
     /// Some budget limits retries: `retry` loops count their attempts.
     meter_retries: bool,
+    /// A `retry` was compiled without that counter.
+    uncounted_retries: bool,
 }
 
 const BUDGET_KEYS: &str = "timeout, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros";
@@ -265,6 +267,7 @@ pub fn analyze(modules: &[Module], fuse_ops: bool, host_names: &HashMap<String, 
         fixups: vec![],
         budget_stack: vec![],
         meter_retries: false,
+        uncounted_retries: false,
     };
     let result = c.run(modules, fuse_ops);
     let locals = c.locals.iter().map(|l| LocalType { ty: close(&c.subst, &l.ty), ..l.clone() }).collect();
@@ -370,6 +373,7 @@ impl Compiler {
             externs,
             records: c.record_order.iter().map(|n| ir::Record { name: n.clone(), fields: c.records[n].clone() }).collect(),
             enums: c.enum_order.iter().map(|n| ir::Enum { name: n.clone(), variants: c.enums[n].clone() }).collect(),
+            uncounted_retries: c.uncounted_retries,
     };
     // v1 for every program without IR v2 features (0.1 IR stays v1).
     prog.ir_version = prog.required_version();
@@ -2344,6 +2348,8 @@ impl Compiler {
                 if self.meter_retries {
                     // Another attempt follows: count it against `max_retries`.
                     self.emit(Op::RetryTick, line);
+                } else {
+                    self.uncounted_retries = true;
                 }
                 if let Some(b) = backoff {
                     let bt = self.expr(b)?;

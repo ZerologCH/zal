@@ -330,7 +330,7 @@ pub struct Budget {
     pub timeout_ms: Option<i64>,
     pub max_parallel: Option<u32>,
     pub max_tool_calls: Option<u64>,
-    /// IR v3: calls plus taken backward jumps (loop iterations).
+    /// IR v3: calls, started tasks and taken backward jumps (loop iterations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
     /// IR v3: repeated `retry` attempts.
@@ -342,6 +342,16 @@ pub struct Budget {
     /// IR v3: cost reported by host calls, in micro-units (1 USD = 1_000_000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_micros: Option<u64>,
+}
+
+impl Op {
+    /// The jump target of a branch (all but the fall-through).
+    pub fn target(&self) -> Option<u32> {
+        match *self {
+            Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) | Op::JumpIfNotLt(t) | Op::ForNext(_, t) | Op::JumpIfNotTag(_, t) | Op::UnwrapOrJump(_, t) | Op::MapGetJump(_, t) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 impl Budget {
@@ -428,6 +438,12 @@ pub struct Program {
     pub externs: Vec<Extern>,
     pub records: Vec<Record>,
     pub enums: Vec<Enum>,
+    /// The program has `retry` blocks whose attempts are not counted, because
+    /// its source names no `max_retries` (they carry no `RetryTick`, so the
+    /// program stays below IR v3). The VM refuses to run it under a host cap
+    /// on retries, which would have no effect. Absent in IR written before 0.4.2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncounted_retries: bool,
 }
 
 /// Deepest operand stack `Program::verify` accepts in one function. Real
@@ -604,32 +620,22 @@ impl Program {
             if locals < f.params.len() {
                 return Err(err(0, "fewer locals than parameters".into()));
             }
-            let mut depth: Vec<Option<u32>> = vec![None; n];
-            let mut work = vec![(0usize, 0u32)];
-            let mut max = 0u32;
-            while let Some((pc, d)) = work.pop() {
-                if pc >= n {
-                    return Err(err(pc, "control runs off the end".into()));
-                }
-                match depth[pc] {
-                    Some(x) if x == d => continue,
-                    Some(x) => return Err(err(pc, format!("stack depth {d} meets {x}"))),
-                    None => depth[pc] = Some(d),
-                }
+            if f.budget.as_ref().is_some_and(|b| b.max_parallel == Some(0)) {
+                return Err(err(0, "`max_parallel` 0 would let no host call start".into()));
+            }
+            // What one op needs, whatever leads to it: its indices are in
+            // range; returns its (pops, pushes).
+            let arity = |pc: usize| -> Result<(u32, u32), String> {
                 let op = f.code[pc];
                 let local = |i: u16| -> Result<(), String> {
                     if (i as usize) < locals { Ok(()) } else { Err(err(pc, format!("local {i} out of range"))) }
-                };
-                let target = |t: u32| -> Result<usize, String> {
-                    if (t as usize) < n { Ok(t as usize) } else { Err(err(pc, format!("jump target {t} out of range"))) }
                 };
                 let callee = |idx: u32, argc: u16| -> Result<(), String> {
                     let g = self.functions.get(idx as usize).ok_or_else(|| err(pc, format!("function {idx} out of range")))?;
                     if g.params.len() != argc as usize { return Err(err(pc, format!("call of {} with {argc} args", g.name))); }
                     Ok(())
                 };
-                // (pops, pushes, successors)
-                let (pops, pushes): (u32, u32) = match op {
+                Ok(match op {
                     Op::Const(c) => {
                         if (c as usize) >= self.consts.len() { return Err(err(pc, format!("constant {c} out of range"))); }
                         (0, 1)
@@ -690,7 +696,25 @@ impl Program {
                         let n = match b { Builtin::Push | Builtin::Remove => 1, Builtin::Set | Builtin::MapSet => 2, _ => return Err(err(pc, "UpdLocal on unsupported builtin".into())) };
                         (n, 0)
                     }
-                };
+                })
+            };
+            let target = |pc: usize, t: u32| -> Result<usize, String> {
+                if (t as usize) < n { Ok(t as usize) } else { Err(err(pc, format!("jump target {t} out of range"))) }
+            };
+            let mut depth: Vec<Option<u32>> = vec![None; n];
+            let mut work = vec![(0usize, 0u32)];
+            let mut max = 0u32;
+            while let Some((pc, d)) = work.pop() {
+                if pc >= n {
+                    return Err(err(pc, "control runs off the end".into()));
+                }
+                match depth[pc] {
+                    Some(x) if x == d => continue,
+                    Some(x) => return Err(err(pc, format!("stack depth {d} meets {x}"))),
+                    None => depth[pc] = Some(d),
+                }
+                let op = f.code[pc];
+                let (pops, pushes) = arity(pc)?;
                 if d < pops {
                     return Err(err(pc, format!("stack underflow ({d} < {pops})")));
                 }
@@ -703,13 +727,25 @@ impl Program {
                 }
                 match op {
                     Op::Ret | Op::Trap => {}
-                    Op::Jump(t) => work.push((target(t)?, nd)),
+                    Op::Jump(t) => work.push((target(pc, t)?, nd)),
                     Op::JumpIfFalse(t) | Op::JumpIfTrue(t) | Op::JumpIfNotLt(t) | Op::ForNext(_, t) | Op::JumpIfNotTag(_, t) | Op::UnwrapOrJump(_, t) | Op::MapGetJump(_, t) => {
-                        work.push((target(t)?, nd));
+                        work.push((target(pc, t)?, nd));
                         work.push((pc + 1, nd));
                     }
                     _ => work.push((pc + 1, nd)),
                 }
+            }
+            // Ops that no path reaches never run, but the native code
+            // generators and the disassembler still look at them: their
+            // indices and targets must be in range, too.
+            for pc in (0..n).filter(|&pc| depth[pc].is_none()) {
+                arity(pc)?;
+                if let Some(t) = f.code[pc].target() {
+                    target(pc, t)?;
+                }
+            }
+            if !matches!(f.code[n - 1], Op::Ret | Op::Trap | Op::Jump(_)) {
+                return Err(err(n - 1, "control runs off the end".into()));
             }
             out.push(max);
             all.push(depth);

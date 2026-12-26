@@ -63,7 +63,7 @@ pub struct Stats {
     pub replayed: u64,
     /// Checkpoints executed and written to the journal (durable runs).
     pub journaled: u64,
-    /// Calls plus taken backward jumps: the unit of `max_steps`.
+    /// Calls, started tasks and taken backward jumps: the unit of `max_steps`.
     pub steps: u64,
     /// Repeated `retry` attempts (IR v3 programs that limit retries).
     pub retries: u64,
@@ -196,6 +196,10 @@ pub struct Vm<'p, H: Host, B: Broker> {
     /// `stats.host_calls` when this run started: the stats add up over runs,
     /// `max_tool_calls` counts one run.
     calls_before: u64,
+    /// The host's cap on tool calls. Unlike the program's own
+    /// `max_tool_calls`, it also counts what replayed checkpoints called.
+    calls_cap: Option<u64>,
+    calls_replayed: u64,
     inflight: u32,
     deferred: VecDeque<(u32, u32, Vec<Value>)>,
     budget: Budget,
@@ -326,6 +330,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             calls: Default::default(),
             next_call: 1,
             calls_before: 0,
+            calls_cap: None,
+            calls_replayed: 0,
             inflight: 0,
             deferred: VecDeque::new(),
             budget: Budget::default(),
@@ -369,7 +375,12 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         let Some(d) = self.durable.as_mut() else { return Ok(()) };
         let f = &self.prog.functions[fidx as usize];
         let args_json: Vec<serde_json::Value> = args.iter().zip(&f.params).map(|(v, (_, t))| value::to_json(v, t, self.prog)).collect();
-        let ir = self.prog.to_json();
+        // `uncounted_retries` is a note about the compilation, not part of what
+        // runs: journals written before it existed must still match.
+        let ir = match self.prog.uncounted_retries {
+            true => zal_ir::Program { uncounted_retries: false, ..self.prog.clone() }.to_json(),
+            false => self.prog.to_json(),
+        };
         let a = serde_json::to_string(&args_json).unwrap_or_default();
         let fp = format!("{:016x}", fnv64(&[ir.as_bytes(), entry.as_bytes(), a.as_bytes()]));
         let jerr = |m: String| RunError { msg: format!("journal: {m}"), trace: vec![] };
@@ -558,6 +569,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.ready.clear();
         self.timers.clear();
         self.calls_before = self.stats.host_calls;
+        self.calls_replayed = 0;
     }
 
     /// Run `entry` to completion. The broker must grant every effect the entry
@@ -597,12 +609,26 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.budget.max_retries = tighter(self.budget.max_retries, caps.max_retries);
         self.budget.max_tokens = tighter(self.budget.max_tokens, caps.max_tokens);
         self.budget.max_cost_micros = tighter(self.budget.max_cost_micros, caps.max_cost_micros);
-        self.deadline = self.budget.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+        if caps.max_retries.is_some() && self.prog.uncounted_retries {
+            return trap(
+                "the host limits `max_retries`, but this program was compiled without a retry counter; name `max_retries` in its budget and compile it again",
+            );
+        }
+        if self.budget.max_parallel == Some(0) && !f.effects.is_empty() {
+            return trap("`max_parallel` is 0, so no host call could ever start; allow at least 1, or deny the tools in the policy");
+        }
+        // Usage counts in journals whenever a limit counts it, also when only
+        // the host sets the limit: a resume must not start at zero.
+        self.calls_cap = caps.max_tool_calls;
+        self.metered = self.prog.ir_version >= 3 || self.budget.is_v3() || self.calls_cap.is_some();
+        // A limit too far away for the clock is no limit.
+        self.deadline = self.budget.timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms.max(0) as u64)));
         if let Some(l) = self.time_limit {
-            let d = Instant::now() + l;
-            self.deadline = Some(self.deadline.map_or(d, |x| x.min(d)));
-            if self.budget.timeout_ms.is_none() {
-                self.budget.timeout_ms = Some(l.as_millis() as i64);
+            if let Some(d) = Instant::now().checked_add(l) {
+                self.deadline = Some(self.deadline.map_or(d, |x| x.min(d)));
+                if self.budget.timeout_ms.is_none() {
+                    self.budget.timeout_ms = Some(i64::try_from(l.as_millis()).unwrap_or(i64::MAX));
+                }
             }
         }
         // First: the host must see the old run's cancels before the new run starts.
@@ -917,6 +943,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.stats.host_calls += 1;
         if let Some(max) = self.budget.max_tool_calls {
             if self.stats.host_calls - self.calls_before > max {
+                return trap(format!("budget exceeded: more than {max} tool calls"));
+            }
+        }
+        if let Some(max) = self.calls_cap {
+            if (self.stats.host_calls - self.calls_before).saturating_add(self.calls_replayed) > max {
                 return trap(format!("budget exceeded: more than {max} tool calls"));
             }
         }
@@ -1269,7 +1300,20 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     self.fibers[c as usize].meters = ms;
                 }
                 stack.push(Value::Task(c));
-                Some(native::ZAL_NEXT)
+                // One step, as in the interpreter.
+                match self.charge_steps(fid, 1) {
+                    Ok(false) => Some(native::ZAL_NEXT),
+                    Ok(true) => {
+                        frames.last_mut().unwrap().pc = pc as usize + 1;
+                        self.stop_fiber(fid);
+                        Some(ZAL_EXIT_SUSPEND)
+                    }
+                    Err(e) => {
+                        frames.last_mut().unwrap().pc = pc as usize + 1;
+                        s.err = Some(e);
+                        Some(ZAL_EXIT_TRAP)
+                    }
+                }
             }
             Op::Await => {
                 let Some(Value::Task(c)) = stack.last() else { return None };
@@ -1541,7 +1585,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         }
 
         // Budget deadline and fair preemption are checked on loop back-edges
-        // and calls only: every unbounded execution passes one of them, and
+        // and calls only: every unbounded turn passes one of them (chains of
+        // tasks are many turns; the scheduler checks the clock there), and
         // straight-line code pays nothing.
         macro_rules! tick {
             () => {
@@ -1999,6 +2044,11 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                         self.fibers[c as usize].meters = ms;
                     }
                     push!(Value::Task(c));
+                    // A started task is a step like a call: a task that only
+                    // starts tasks would otherwise never count.
+                    if self.charge_steps(fid, 1)? {
+                        stop_here!();
+                    }
                 }
                 Op::BudgetSpawn(fi, argc) => {
                     let c = self.spawn_from(fi, stack, argc as usize);
@@ -2012,6 +2062,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     ms.push(Rc::new(Meter::new(MeterKind::Scope(c), limits, deadline)));
                     self.fibers[c as usize].meters = ms;
                     push!(Value::Task(c));
+                    if self.charge_steps(fid, 1)? {
+                        stop_here!();
+                    }
                 }
                 Op::BudgetAwait => {
                     if self.fibers[fid as usize].meters.iter().any(|m| m.failed.get().is_some()) {
@@ -2164,7 +2217,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                             push!(Value::Bool(hit));
                             // A replayed checkpoint costs what it cost when it ran.
                             if !used.is_zero() {
-                                self.stats.steps += used.steps;
+                                self.stats.steps = self.stats.steps.saturating_add(used.steps);
+                                self.calls_replayed = self.calls_replayed.saturating_add(used.tool_calls);
                                 if self.charge(fid, used)? {
                                     stop_here!();
                                 }

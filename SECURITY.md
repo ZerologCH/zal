@@ -61,46 +61,31 @@
     statically wider inner literal is a compile error. Token and cost usage
     comes from the host; negative or malformed usage is a host failure (fail
     closed), arithmetic is integer and saturating. Broker caps bound the budget
-    keys, except where "Known limits" says otherwise. In programs that use 0.4
-    budgets, journaled checkpoints carry their body's usage: a resume charges a
-    replayed checkpoint to the enclosing scopes again. The run-wide
-    `max_tool_calls` is not part of that; it counts the calls of the current
-    process and starts at zero after a resume.
+    keys, except where "Known limits" says otherwise. In a run with
+    such limits, journaled checkpoints carry their body's usage: a resume
+    charges a replayed checkpoint to the enclosing scopes and the host's caps
+    again. A run-wide `max_tool_calls` that the program names is not part of
+    that; it counts the calls of the current process.
 
 ## Known limits
 
-These gaps are open in 0.4.1. We confirmed them by running programs on x86-64
-Linux with the `vm`, Cranelift and x64 backends, unless a point says otherwise.
-We plan to fix them in the next version.
-
-- **The host's cap on retries has no effect unless the program itself names
-  `max_retries`.** With the policy cap alone, `retry(..)` runs without that limit
-  and without a warning.
-- **After a resume, the host's caps on steps, tokens, cost and retries start at
-  zero**, unless the program itself uses 0.4 budgets. The cap on tool calls
-  starts at zero after a resume in every program. Hosts that need a limit over
-  several resumes must count themselves.
-- **The step cap does not stop tasks that only start further tasks.** Steps are
-  calls and taken backward jumps. Starting or awaiting a task is not a step, and
-  a built-in counts as nothing, however much it does. The number of tasks has no
-  limit of its own. The time limit stops such a program; its memory use can
-  grow until then.
-- **A host cap of 0 parallel calls makes a program that calls a tool wait
-  forever.** Policy files refuse the value 0; this concerns Rust hosts that set
-  the cap directly. Leave out the grant instead.
-- **`Vm::set_time_limit` panics on a duration too large for the clock**, for
-  example `Duration::MAX`.
-- **A malformed `.zir.json` file can make the native backends panic while they
-  compile it.** This ends the process unless the host catches the panic. We know
-  of no memory error from this. Use the `vm` backend for IR files you do not
-  trust.
+- **A host cap on retries needs a program that counts them.** The compiler
+  counts retries only in programs that name `max_retries`. The VM refuses to run
+  any other program with a `retry` block under such a cap. IR files written
+  before 0.4.2 do not say whether they contain `retry`; for them the cap has no
+  effect. Compile them again, or limit steps, tool calls and time.
+- **After a resume, the host's caps count what the finished checkpoints
+  recorded.** A checkpoint that was cut off is not recorded, and neither is
+  anything if the run that wrote the journal had no limit. The time limit starts
+  again with every resume, and so does a `max_tool_calls` that only the program
+  names. Hosts that need a hard total over many resumes must count themselves.
+- **Awaiting a task and running a built-in are not steps**, however much the
+  built-in does. Always set a time limit as well.
 - **Very large declarations and functions can take minutes to compile**, most of
   all with Cranelift. No budget covers compiling. Limit its time and memory from
   outside for source and IR files you do not trust.
-
-Always set a time limit. In our tests the time limit, and within one run the
-host's caps on tool calls, tokens and cost, held on all three backends when only
-the host set them. The cap on steps held for loops and calls.
+- For IR files from someone you do not trust, the `vm` backend stays the safer
+  choice: no machine code is generated from them.
 
 ## Unsafe code
 
@@ -110,7 +95,7 @@ crate root (`#![deny(unsafe_code)]`) and allow it only on the items listed
 here; the compiler enforces that no other code uses `unsafe`. The conditions
 are documented at the main entry points, not at every single site. Counted as
 `unsafe { }` blocks, `unsafe fn`, `unsafe impl` and `unsafe extern` in `src/`
-(tests excluded), as of 0.4.1.
+(tests excluded), as of 0.4.2.
 
 | Crate | Root attribute | Sites | Where and why |
 |---|---|---|---|
@@ -126,6 +111,25 @@ The 0.4 features (generics, closures, nested and token/cost budgets) added no
 safe code in `vm/src/budget.rs` and the scheduler.
 
 ## Advisories
+
+### 2026-12-26: limits of the host that did not hold (fixed in 0.4.2, unreleased)
+
+**Affected:** all versions up to and including 0.4.1, on every backend unless a
+point says otherwise. The gaps were listed as known limits in 0.4.1.
+
+1. The host's cap on retries had no effect unless the program itself named
+   `max_retries`.
+2. After a resume, the host's caps on steps, tokens, cost and retries started at
+   zero for programs without 0.4 budgets, and the cap on tool calls in every
+   program.
+3. The step cap did not stop tasks that only start further tasks. The time limit
+   did.
+4. A malformed IR file could make the native backends panic while they compile
+   it. We know of no memory error from this.
+5. A host cap of 0 parallel calls could wait forever, and `Vm::set_time_limit`
+   panicked on a duration too large for the clock.
+
+**What to do:** update to 0.4.2 and compile saved IR files again.
 
 ### 2026-12-23: memory safety of the native backends, limits (fixed in 0.4.1)
 
@@ -169,8 +173,8 @@ x86-64 Linux, is named in each point; the rest was found by reading the code.
    for the caps on retries, tokens and cost, and with Cranelift for `budget(..)`
    scopes. By the code, the host's cap on tool calls still held, and
    capabilities were still checked for every call. 0.4.1 charges tasks to their
-   parent's budgets. The host's cap on retries still has a gap, see "Known
-   limits".
+   parent's budgets. The host's cap on retries still had a gap in 0.4.1; from
+   0.4.2 on, a program that does not count retries is refused under such a cap.
 5. A program that only starts and awaits short tasks could run past its time
    limit, and `timeout(d)` did not stop a computing body (both confirmed on
    0.1.0, 0.2.0-dev, 0.3.0-dev and 0.4.0-dev with the `vm` backend). By the

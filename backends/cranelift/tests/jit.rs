@@ -231,6 +231,7 @@ fn program(consts: Vec<K>, functions: Vec<Function>) -> Program {
         externs: vec![],
         records: vec![],
         enums: vec![],
+        uncounted_retries: false,
     }
 }
 

@@ -29,7 +29,7 @@ fn aot_object_links_and_runs() {
         params: vec![("n".into(), Ty::Int)], ret: Ty::Int, locals: 3,
         lines: vec![0; code.len()], code, effects: vec![], budget: None, slot_tags: vec![], slot_seal: 0,
     };
-    let prog = Program { ir_version: 1, module: "t".into(), consts: vec![CV::Int(0)], functions: vec![f], externs: vec![], records: vec![], enums: vec![] };
+    let prog = Program { ir_version: 1, module: "t".into(), consts: vec![CV::Int(0)], functions: vec![f], externs: vec![], records: vec![], enums: vec![], uncounted_retries: false };
     prog.verify().unwrap();
 
     let obj = aot_object(&prog).unwrap();

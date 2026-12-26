@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.2 — unreleased
+
+Limits that only the host sets now hold in more cases. See SECURITY.md,
+"Advisories".
+
+- A started task (`spawn`, a `parallel` branch, a budget scope, ..) counts as
+  one step. A task that only starts tasks was never stopped by `max_steps`, only
+  by the time limit. Programs with many tasks reach a step limit earlier than
+  before.
+- A host cap on retries no longer passes silently when the program has `retry`
+  blocks but no counter: the run is refused with a message that says what to
+  do. The IR carries a new optional field, `uncounted_retries`, for this; the
+  IR version is unchanged. Rust code that builds a `zal_ir::Program` by hand must
+  set the field.
+- Checkpoints record what they spent whenever a limit counts it, also when only
+  the host sets that limit. After a resume the host's caps on steps, tokens and
+  cost used to start at zero for programs without 0.4 budgets, and the cap on
+  tool calls in every program. The program's own `max_tool_calls` still counts
+  one process.
+- A cap of 0 parallel calls traps instead of waiting forever, and a time limit
+  too large for the clock means no limit instead of a panic.
+- The IR verifier also checks the indices of ops that no path reaches. Such an
+  op with a wrong index made the native code generators panic.
+
 ## 0.4.1 — 2026-12-23
 
 Security fixes. Everybody should update: time limits could be exceeded on every

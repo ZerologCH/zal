@@ -274,7 +274,9 @@ Budgets are literal and apply to the run whose entry is the workflow:
 Since 0.4 a workflow budget may also limit `max_steps`, `max_retries`,
 `max_tokens` and `max_cost_micros` (below); crossing one traps the run like
 `max_tool_calls`. A broker's caps (`"caps": {"max_tokens": ..}` in a policy)
-are ceilings for the keys, with the gaps in SECURITY.md, "Known limits".
+are ceilings for every key. Under a cap on `max_retries` the VM refuses a
+program with `retry` blocks that does not name `max_retries` itself, because
+nothing would count them (SECURITY.md, "Known limits").
 Budgets of nested workflows called from another workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
 memory budgets are *reserved*.
 
@@ -298,7 +300,7 @@ own fiber in a new budget scope. Keys (each a positive literal):
 | Key | Counts | Unit |
 |---|---|---|
 | `timeout` | wall time of the scope | duration |
-| `max_steps` | calls plus taken backward jumps (loop iterations) of every fiber in the scope | steps |
+| `max_steps` | calls, started tasks (since 0.4.2) and taken backward jumps (loop iterations) of every fiber in the scope | steps |
 | `max_tool_calls` | extern calls started in the scope | calls |
 | `max_retries` | repeated `retry` attempts (the first attempt is not a retry) | attempts |
 | `max_tokens` | tokens the host reports for calls made in the scope | tokens |

@@ -472,6 +472,12 @@ fn verifier_rejects_malformed_bytecode() {
         ("bad jump", Box::new(|p| { let n = p.functions[0].code.len(); p.functions[0].code[n - 1] = zal_ir::Op::Jump(999) })),
         ("runs off the end", Box::new(|p| { p.functions[0].code.pop(); p.functions[0].lines.pop(); })),
         ("bad constant", Box::new(|p| p.functions[0].code.insert(0, zal_ir::Op::Const(999)))),
+        // Ops after the final return never run, but code generators read them.
+        ("unreachable bad constant", Box::new(|p| p.functions[0].code.extend([zal_ir::Op::Const(999), zal_ir::Op::Ret]))),
+        ("unreachable bad local", Box::new(|p| p.functions[0].code.extend([zal_ir::Op::LoadLocal(99), zal_ir::Op::Ret]))),
+        ("unreachable bad callee", Box::new(|p| p.functions[0].code.extend([zal_ir::Op::Call(99, 0), zal_ir::Op::Ret]))),
+        ("unreachable bad jump", Box::new(|p| p.functions[0].code.push(zal_ir::Op::Jump(999)))),
+        ("unreachable open end", Box::new(|p| p.functions[0].code.push(zal_ir::Op::Unit))),
     ];
     for (name, mutate) in cases {
         let mut p = base.clone();
