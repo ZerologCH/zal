@@ -71,16 +71,26 @@
 
 - **A host cap on retries needs a program that counts them.** The compiler
   counts retries only in programs that name `max_retries`. The VM refuses to run
-  any other program with a `retry` block under such a cap. IR files written
-  before 0.4.2 do not say whether they contain `retry`; for them the cap has no
-  effect. Compile them again, or limit steps, tool calls and time.
+  any other program with a `retry` block under such a cap. The
+  `uncounted_retries` flag is a claim made by the IR file: IR files written
+  before 0.4.2 do not set it, and a crafted IR file can omit it too, in which
+  case the retry cap has no effect. Compile untrusted source yourself, or limit
+  steps, tool calls and time.
 - **After a resume, the host's caps count what the finished checkpoints
-  recorded.** A checkpoint that was cut off is not recorded, and neither is
-  anything if the run that wrote the journal had no limit. The time limit starts
-  again with every resume, and so does a `max_tool_calls` that only the program
-  names. Hosts that need a hard total over many resumes must count themselves.
+  recorded.** Usage is missing if a checkpoint was cut off, if a task outlived
+  its checkpoint (its work after the checkpoint finishes is not recorded in that
+  checkpoint), if the journal was written by 0.4.1 or older for an IR v1/v2
+  program (even with host caps set), or if the earlier run had no metered limit
+  (for example, only `timeout`, `max_parallel`, or the program's own
+  `max_tool_calls`). Do not rely on host caps when resuming journals written
+  before 0.4.2. The time limit starts again with every resume, and so does a
+  `max_tool_calls` that only the program names. Hosts that need a hard total
+  over many resumes must count themselves.
 - **Awaiting a task and running a built-in are not steps**, however much the
   built-in does. Always set a time limit as well.
+- **The frozen `zal native` reference backend reads only `timeout_ms`,
+  `max_parallel` and `max_tool_calls` from policy caps**; it ignores
+  `max_steps`, `max_retries`, `max_tokens` and `max_cost_micros`.
 - **Very large declarations and functions can take minutes to compile**, most of
   all with Cranelift. No budget covers compiling. Limit its time and memory from
   outside for source and IR files you do not trust.
@@ -121,7 +131,9 @@ point says otherwise. The gaps were listed as known limits in 0.4.1.
    `max_retries`.
 2. After a resume, the host's caps on steps, tokens, cost and retries started at
    zero for programs without 0.4 budgets, and the cap on tool calls in every
-   program.
+   program. Journals already written by 0.4.1 or older for IR v1/v2 programs
+   (or written without a metered limit) still carry no usage when resumed on
+   0.4.2.
 3. The step cap did not stop tasks that only start further tasks. The time limit
    did.
 4. A malformed IR file could make the native backends panic while they compile
@@ -129,7 +141,8 @@ point says otherwise. The gaps were listed as known limits in 0.4.1.
 5. A host cap of 0 parallel calls could wait forever, and `Vm::set_time_limit`
    panicked on a duration too large for the clock.
 
-**What to do:** update to 0.4.2 and compile saved IR files again.
+**What to do:** update to 0.4.2, compile saved IR files again, and do not rely
+on host caps when resuming journals written before 0.4.2.
 
 ### 2026-12-23: memory safety of the native backends, limits (fixed in 0.4.1)
 

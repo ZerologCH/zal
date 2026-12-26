@@ -274,7 +274,9 @@ Budgets are literal and apply to the run whose entry is the workflow:
 Since 0.4 a workflow budget may also limit `max_steps`, `max_retries`,
 `max_tokens` and `max_cost_micros` (below); crossing one traps the run like
 `max_tool_calls`. A broker's caps (`"caps": {"max_tokens": ..}` in a policy)
-are ceilings for every key. Under a cap on `max_retries` the VM refuses a
+are ceilings for every key in the VM and Cranelift/x64 backends (the frozen
+`zal native` reference backend enforces only `timeout_ms`, `max_parallel` and
+`max_tool_calls`). Under a cap on `max_retries` the VM refuses a
 program with `retry` blocks that does not name `max_retries` itself, because
 nothing would count them (SECURITY.md, "Known limits").
 Budgets of nested workflows called from another workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
