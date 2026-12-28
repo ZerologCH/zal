@@ -14,7 +14,7 @@ mod x64_vm {
             // the verifier error itself, as the suite expects.
             let m = zal_backend_x64::backend().jit(p);
             if let Ok(m) = &m {
-                vm.set_native(m.table());
+                unsafe { vm.set_native(m.table()) };
             }
             let m = m.ok();
             // Field order: the Vm drops before the code it calls into.
@@ -55,7 +55,7 @@ fn x64_runs_and_traps_like_the_interpreter() {
         for arg in [5, i64::MAX - 1] {
             let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
             if native {
-                vm.set_native(m.table());
+                unsafe { vm.set_native(m.table()) };
             }
             out.push(match vm.run("f", vec![zal_vm::Value::Int(arg)]) {
                 Ok(v) => v.to_string(),
@@ -95,7 +95,7 @@ fn again() -> Int {
     for native in [false, true] {
         let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
         if native {
-            vm.set_native(m.table());
+            unsafe { vm.set_native(m.table()) };
         }
         let v = vm.run("tasks", vec![zal_vm::Value::Int(10)]).unwrap();
         seen.push((v.to_string(), vm.stats.steps));
@@ -106,7 +106,7 @@ fn again() -> Int {
     let mut broker = PolicyBroker::new(vec![]);
     broker.caps.max_steps = Some(1000);
     let mut vm = zal_vm::Vm::new(&p, MockHost::default(), broker);
-    vm.set_native(m.table());
+    unsafe { vm.set_native(m.table()) };
     vm.set_time_limit(Duration::from_secs(60));
     assert_eq!(vm.run("again", vec![]).unwrap_err().msg, "budget exceeded: more than 1000 steps");
     assert!(vm.stats.steps <= 1100, "{} steps before the cap held", vm.stats.steps);

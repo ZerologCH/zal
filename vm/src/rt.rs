@@ -201,10 +201,13 @@ unsafe fn lean_op(ctx: *mut ZalCtx, pc: u32, op: Op) -> u32 {
                 },
                 (Value::Dur(x), Value::Dur(y)) => Value::Dur(x.saturating_add(*y)),
                 (Value::Str(x), Value::Str(y)) => {
-                    let mut st = String::with_capacity(x.len() + y.len());
-                    st.push_str(x);
-                    st.push_str(y);
-                    Value::Str(Rc::from(st))
+                    if x.is_empty() {
+                        Value::Str(Rc::clone(y))
+                    } else if y.is_empty() {
+                        Value::Str(Rc::clone(x))
+                    } else {
+                        Value::Str(crate::value::concat_str2(x, y))
+                    }
                 }
                 _ => return SLOW,
             };
@@ -516,7 +519,7 @@ unsafe fn lean_op(ctx: *mut ZalCtx, pc: u32, op: Op) -> u32 {
             let v = pop(c);
             let Value::Str(k) = pop(c) else { unreachable!() };
             let Value::Map(m) = &mut *top(c, 0) else { unreachable!() };
-            Rc::make_mut(m).insert(k, v);
+            crate::value::rc_mut(m).insert(k, v);
         }
         Op::Builtin(b, argc) => {
             if builtin(ctx, b as u32, argc as u32) != 0 {
@@ -772,12 +775,12 @@ pub(crate) unsafe fn builtin(ctx: *mut ZalCtx, code: u32, argc: u32) -> u32 {
             let x = pop(c);
             let Value::Int(i) = pop(c) else { unreachable!() };
             let Value::List(xs) = &mut *top(c, 0) else { unreachable!() };
-            Rc::make_mut(xs)[i as usize] = x;
+            crate::value::rc_mut(xs)[i as usize] = x;
         }
         B::Remove => {
             let Value::Int(i) = pop(c) else { unreachable!() };
             let Value::List(xs) = &mut *top(c, 0) else { unreachable!() };
-            Rc::make_mut(xs).remove(i as usize);
+            crate::value::rc_mut(xs).remove(i as usize);
         }
         B::Range => {
             let Value::Int(k) = *top(c, 0) else { unreachable!() };
@@ -808,7 +811,7 @@ pub(crate) unsafe fn builtin(ctx: *mut ZalCtx, code: u32, argc: u32) -> u32 {
             let v = pop(c);
             let Value::Str(k) = pop(c) else { unreachable!() };
             let Value::Map(m) = &mut *top(c, 0) else { unreachable!() };
-            Rc::make_mut(m).insert(k, v);
+            crate::value::rc_mut(m).insert(k, v);
         }
         B::MapKeys => {
             let Value::Map(m) = &*top(c, 0) else { unreachable!() };
@@ -817,8 +820,13 @@ pub(crate) unsafe fn builtin(ctx: *mut ZalCtx, code: u32, argc: u32) -> u32 {
             *top(c, 0) = Value::List(Rc::new(keys.into_iter().map(Value::Str).collect()));
         }
         B::ToStr => {
-            let s = (*top(c, 0)).to_string();
-            *top(c, 0) = Value::Str(Rc::from(s));
+            let s = match &*top(c, 0) {
+                Value::Int(n) => crate::value::int_to_rc_str(*n),
+                Value::Str(s) => Rc::clone(s),
+                Value::Bool(b) => Rc::from(if *b { "true" } else { "false" }),
+                v => Rc::from(v.to_string()),
+            };
+            *top(c, 0) = Value::Str(s);
         }
         B::JsonStr => {
             let Value::Str(x) = &*top(c, 0) else { unreachable!() };

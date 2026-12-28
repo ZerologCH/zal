@@ -146,6 +146,15 @@ struct Durable {
 /// Key under which a durable run records what it belongs to.
 const RUN_KEY: &str = "$run";
 
+/// Bytes charged per list element or map key list entry (`max_alloc_bytes`).
+const VALUE_BYTES: usize = std::mem::size_of::<Value>();
+
+/// Bytes charged for a map insert: the key text plus slot overhead.
+#[inline]
+fn map_entry_bytes(k: &str) -> usize {
+    k.len() + std::mem::size_of::<(Rc<str>, Value)>() + 1
+}
+
 /// FNV-1a over bytes: stable across processes and Rust versions (the
 /// journal outlives the process that wrote it).
 fn fnv64(parts: &[&[u8]]) -> u64 {
@@ -192,6 +201,9 @@ pub struct Vm<'p, H: Host, B: Broker> {
     pub broker: B,
     /// Calls in flight: the waiting fiber and the extern called.
     calls: host::FxMap<u64, (u32, u32)>,
+    /// Scope meters with `max_parallel` that an in-flight call occupies a
+    /// slot of (ZAL 0.5); released when the call ends or is cancelled.
+    call_meters: host::FxMap<u64, Vec<Rc<Meter>>>,
     next_call: u64,
     /// `stats.host_calls` when this run started: the stats add up over runs,
     /// `max_tool_calls` counts one run.
@@ -238,6 +250,47 @@ pub struct Vm<'p, H: Host, B: Broker> {
     durable: Option<Durable>,
     /// IR v3 program: checkpoint bodies journal their budget usage.
     metered: bool,
+    /// Some budget of the program (or the run) sets `max_alloc_bytes`: only
+    /// then are allocations charged, and metered fibers run interpreted.
+    alloc_limits: bool,
+    /// Shared empty list for `MakeList(0)` (same technique as Cranelift's
+    /// `jit_constants`: copy-on-write detaches on first push).
+    empty_list: Rc<Vec<Value>>,
+}
+
+/// Debug builds only: before every op of the interpreter loop, check that `op`
+/// stays above its frame's locals and inside the stack buffer. Counted here a second time,
+/// independently of `Program::verify`, so that a gap in the verifier panics
+/// (see the IR fuzz test) instead of corrupting memory.
+#[cfg(debug_assertions)]
+fn debug_check_op(op: Op, f: &zal_ir::Function, stack_base: usize, base: usize, sp: usize, cap: usize) {
+    const V: usize = std::mem::size_of::<Value>();
+    let (pops, pushes): (usize, usize) = match op {
+        Op::Const(_) | Op::Unit | Op::LoadLocal(_) | Op::TakeLocal(_) | Op::IndexLL(..) | Op::LoadField(..) | Op::LoadPayload(_) | Op::LenLocal(_) => (0, 1),
+        Op::LoadLocal2(..) => (0, 2),
+        Op::IncLocal(..) | Op::ForNext(..) | Op::MovePayload(..) | Op::Jump(_) | Op::RetryTick => (0, 0),
+        Op::StoreLocal(_) | Op::Pop | Op::JumpIfFalse(_) | Op::JumpIfTrue(_) | Op::JumpIfNotTag(..) | Op::UnwrapOrJump(..) | Op::Ret | Op::Trap => (1, 0),
+        Op::StoreLoad(_) | Op::Neg | Op::Not | Op::TagIs(_) | Op::Payload | Op::TupleGet(_) | Op::FieldGet(_) | Op::Await | Op::BudgetAwait => (1, 1),
+        Op::JumpIfNotLt(_) | Op::MapGetJump(..) => (2, 0),
+        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Index | Op::AwaitTimeout | Op::CkptLeave(_) => (2, 1),
+        Op::CkptEnter(_) => (1, 2),
+        Op::SplitTuple(k) => (1, k as usize),
+        Op::Call(_, n) | Op::Spawn(_, n) | Op::BudgetSpawn(_, n) | Op::Extern(_, n) | Op::Builtin(_, n) => (n as usize, 1),
+        Op::MakeTuple(n) | Op::MakeRecord(n) | Op::MakeList(n) | Op::AwaitAll(n) | Op::Race(n) | Op::ConcatN(n) => (n as usize, 1),
+        Op::MakeVariant(_, has) => (has as usize, 1),
+        Op::UpdLocal(b, _) => (if matches!(b, Builtin::Push | Builtin::Remove) { 1 } else { 2 }, 0),
+    };
+    let top_local = match op {
+        Op::LoadLocal(a) | Op::TakeLocal(a) | Op::StoreLocal(a) | Op::StoreLoad(a) | Op::IncLocal(a, _) | Op::LoadField(a, _) | Op::LoadPayload(a) | Op::LenLocal(a) => Some(a as usize),
+        Op::UnwrapOrJump(a, _) | Op::MapGetJump(a, _) | Op::UpdLocal(_, a) => Some(a as usize),
+        Op::LoadLocal2(a, b) | Op::IndexLL(a, b) | Op::MovePayload(a, b) => Some(a.max(b) as usize),
+        Op::ForNext(b, _) => Some(b as usize + 2),
+        _ => None,
+    };
+    let floor = base + f.locals as usize * V;
+    assert!(sp >= floor + pops * V, "{op:?} in `{}` pops below its frame", f.name);
+    assert!(sp - pops * V + pushes * V <= stack_base + cap * V, "{op:?} in `{}` pushes past the reserved stack", f.name);
+    assert!(top_local.is_none_or(|l| l < f.locals as usize), "{op:?} in `{}` uses a local out of range", f.name);
 }
 
 /// Deepest value `str`/`print` format when an allocation guard is installed.
@@ -287,17 +340,103 @@ fn value_height(v: &Value, max_nodes: usize) -> Option<usize> {
     height.get(&root).copied()
 }
 
-/// Move the top `n` stack values into a tuple/record payload (one allocation).
+#[cold]
+#[inline(never)]
+fn fail_str(msg: &str) -> RunError {
+    RunError { msg: msg.to_string(), trace: vec![] }
+}
+
+#[cold]
+#[inline(never)]
+fn fail_fmt(args: std::fmt::Arguments<'_>) -> RunError {
+    RunError { msg: args.to_string(), trace: vec![] }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_stack(stack: &mut Vec<Value>, want_cap: usize) {
+    let len = stack.len();
+    stack.reserve(want_cap - len);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_frames(frames: &mut Vec<Frame>) {
+    frames.reserve(frames.len().max(16));
+}
+
 #[allow(unsafe_code)]
-#[inline]
-fn take_top(stack: &mut Vec<Value>, n: usize) -> Rc<[Value]> {
-    let at = stack.len() - n;
-    // SAFETY: the n values are moved out, then the length forgets them.
-    unsafe {
-        let xs = value::rc_slice_take(stack.as_ptr().add(at), n);
-        stack.set_len(at);
-        xs
+#[inline(never)]
+unsafe fn op_eq_slow(a: *mut Value, b: *mut Value, is_eq: bool) {
+    let bv = b.read();
+    let av = a.read();
+    a.write(Value::Bool((av == bv) == is_eq));
+}
+
+#[allow(unsafe_code)]
+#[cold]
+#[inline(never)]
+unsafe fn op_arith_slow(a: *mut Value, b: *mut Value, op: Op) -> Result<(), RunError> {
+    let (f, name): (fn(i64, i64) -> Option<i64>, &str) = match op {
+        Op::Sub => (i64::checked_sub, "-"),
+        Op::Mul => (i64::checked_mul, "*"),
+        Op::Div => (i64::checked_div, "/"),
+        Op::Mod => (i64::checked_rem, "%"),
+        _ => unreachable!(),
+    };
+    match (&*a, &*b) {
+        (Value::Int(x), Value::Int(y)) => match f(*x, *y) {
+            Some(r) => {
+                a.write(Value::Int(r));
+                Ok(())
+            }
+            None => Err(fail_fmt(format_args!("integer {name} overflow or division by zero"))),
+        },
+        (Value::Dur(x), Value::Dur(y)) => match f(*x, *y) {
+            Some(r) => {
+                a.write(Value::Dur(r));
+                Ok(())
+            }
+            None => Err(fail_fmt(format_args!("duration {name} overflow"))),
+        },
+        (av, bv) => Err(fail_fmt(format_args!("internal: bad operands {av} {bv}"))),
     }
+}
+
+#[allow(unsafe_code)]
+#[cold]
+#[inline(never)]
+unsafe fn op_cmp_slow(a: *mut Value, b: *mut Value, op: Op) -> Result<(), RunError> {
+    let ord = match (&*a, &*b) {
+        (Value::Int(x), Value::Int(y)) | (Value::Dur(x), Value::Dur(y)) => x.cmp(y),
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (av, bv) => return Err(fail_fmt(format_args!("internal: cannot compare {av} and {bv}"))),
+    };
+    let r = match op {
+        Op::Lt => ord.is_lt(),
+        Op::Le => ord.is_le(),
+        Op::Gt => ord.is_gt(),
+        Op::Ge => ord.is_ge(),
+        _ => unreachable!(),
+    };
+    value::drop_fast(b);
+    value::drop_fast(a);
+    a.write(Value::Bool(r));
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+#[cold]
+#[inline(never)]
+unsafe fn op_lt_slow(a: *mut Value, b: *mut Value) -> Result<bool, RunError> {
+    let lt = match (&*a, &*b) {
+        (Value::Int(x), Value::Int(y)) | (Value::Dur(x), Value::Dur(y)) => x < y,
+        (Value::Str(x), Value::Str(y)) => x < y,
+        (av, bv) => return Err(fail_fmt(format_args!("internal: cannot compare {av} and {bv}"))),
+    };
+    value::drop_fast(b);
+    value::drop_fast(a);
+    Ok(lt)
 }
 
 fn trap<T>(msg: impl Into<String>) -> Result<T, RunError> {
@@ -306,6 +445,7 @@ fn trap<T>(msg: impl Into<String>) -> Result<T, RunError> {
 
 impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     pub fn new(prog: &'p Program, host: H, broker: B) -> Self {
+        value::init_fast_rc_layout();
         // Bytecode is verified once; the interpreter's unchecked stack access depends on it.
         let verified = prog.verify();
         let consts = prog
@@ -328,6 +468,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             host,
             broker,
             calls: Default::default(),
+            call_meters: Default::default(),
             next_call: 1,
             calls_before: 0,
             calls_cap: None,
@@ -353,6 +494,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             keep_output: true,
             durable: None,
             metered: prog.ir_version >= 3,
+            alloc_limits: prog.functions.iter().any(|f| f.budget.as_ref().is_some_and(|b| b.max_alloc_bytes.is_some())),
+            empty_list: Rc::new(Vec::new()),
         }
     }
 
@@ -459,7 +602,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         let mut entry = JournalEntry::new(j);
         if self.metered {
             if let Some(i) = f.meters.iter().rposition(|m| m.kind == MeterKind::Ckpt) {
-                entry.usage = Some(f.meters.remove(i).used.get().to_json());
+                entry.usage = Some(f.meters.remove(i).usage().to_json());
             }
         }
         d.store.put(&d.run_id, key, entry).map_err(|m| format!("journal: {m}"))?;
@@ -538,9 +681,15 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     }
 
     /// Install machine-code bodies: `table[i]` runs function `i` instead of
-    /// the interpreter (None = interpret). The code behind the pointers (e.g.
-    /// a [`JitModule`]) must stay alive while this VM runs.
-    pub fn set_native(&mut self, mut table: Vec<Option<NativeFn>>) {
+    /// the interpreter (`None` = interpret).
+    ///
+    /// # Safety
+    /// Every `Some(f)` in `table` must have been compiled for `self.prog`'s
+    /// function `i` using the ZAL native ABI, and the memory backing those
+    /// function pointers (e.g. a JIT module or linked AOT object) must stay
+    /// alive and executable for as long as this `Vm` holds `table`.
+    #[allow(unsafe_code)]
+    pub unsafe fn set_native(&mut self, mut table: Vec<Option<NativeFn>>) {
         table.resize(self.prog.functions.len(), None);
         if table.iter().all(|f| f.is_none()) {
             table.clear();
@@ -564,6 +713,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         for id in std::mem::take(&mut self.calls).into_keys() {
             self.host.cancel(id);
         }
+        self.call_meters.clear();
         self.inflight = 0;
         self.deferred.clear();
         self.ready.clear();
@@ -609,6 +759,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.budget.max_retries = tighter(self.budget.max_retries, caps.max_retries);
         self.budget.max_tokens = tighter(self.budget.max_tokens, caps.max_tokens);
         self.budget.max_cost_micros = tighter(self.budget.max_cost_micros, caps.max_cost_micros);
+        self.budget.max_alloc_bytes = tighter(self.budget.max_alloc_bytes, caps.max_alloc_bytes);
         // First: the host must see the old run's cancels before the new run starts.
         self.reset_run();
         if caps.max_retries.is_some() && self.prog.uncounted_retries {
@@ -639,6 +790,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         if self.budget.is_v3() {
             // Step/retry/token/cost limits of the run: crossing one traps.
             let m = Meter::new(MeterKind::Run, self.budget.clone(), None);
+            self.alloc_limits |= self.budget.max_alloc_bytes.is_some();
             self.fibers[root as usize].meters.push(Rc::new(m));
         }
         let mut turns: u64 = 0;
@@ -720,6 +872,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         for (id, r) in done {
             let Some((fid, ext)) = self.calls.remove(&id) else { continue };
             self.inflight -= 1;
+            self.release_scope_slots(id);
             let v = r.map_err(|m| RunError { msg: format!("host failure: {m}"), trace: vec![] })?;
             self.check_host_value(ext, &v)?;
             let stop = self.account_usage(fid, id)?;
@@ -902,6 +1055,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 self.host.cancel(id);
                 if self.calls.remove(&id).is_some() {
                     self.inflight -= 1;
+                    self.release_scope_slots(id);
                 }
             }
             Wait::Slot => self.deferred.retain(|(d, _, _)| *d != fid),
@@ -921,7 +1075,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     #[cfg_attr(feature = "profiling", inline(never))]
     fn start_deferred(&mut self) -> Result<(), RunError> {
         while self.budget.max_parallel.is_none_or(|m| self.inflight < m) {
-            let Some((fid, ext, args)) = self.deferred.pop_front() else { break };
+            // The oldest deferred call whose scopes have a free slot; a full
+            // inner scope must not block calls of other scopes behind it.
+            let Some(i) = self.deferred.iter().position(|(f, _, _)| self.scope_slots_free(*f)) else { break };
+            let Some((fid, ext, args)) = self.deferred.remove(i) else { break };
             match self.issue(fid, ext, args)? {
                 Some(v) => {
                     let f = &mut self.fibers[fid as usize];
@@ -934,6 +1091,26 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
         }
         Ok(())
+    }
+
+    /// Every `budget(max_parallel: n)` scope of fiber `fid` has a free slot.
+    #[inline]
+    fn scope_slots_free(&self, fid: u32) -> bool {
+        self.fibers[fid as usize].meters.iter().all(|m| m.limits.max_parallel.is_none_or(|n| m.inflight.get() < n))
+    }
+
+    /// A host call of fiber `fid` may start now (run-wide and scope slots).
+    #[inline]
+    fn has_slot(&self, fid: u32) -> bool {
+        self.budget.max_parallel.is_none_or(|m| self.inflight < m) && self.scope_slots_free(fid)
+    }
+
+    fn release_scope_slots(&mut self, id: u64) {
+        if let Some(ms) = self.call_meters.remove(&id) {
+            for m in ms {
+                m.inflight.set(m.inflight.get().saturating_sub(1));
+            }
+        }
     }
 
     /// Authorize and start a host call. Some(v) when the host answered synchronously.
@@ -981,6 +1158,13 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             Reply::Pending => {
                 self.calls.insert(id, (fid, ext_idx));
                 self.inflight += 1;
+                let ms: Vec<Rc<Meter>> = self.fibers[fid as usize].meters.iter().filter(|m| m.limits.max_parallel.is_some()).cloned().collect();
+                if !ms.is_empty() {
+                    for m in &ms {
+                        m.inflight.set(m.inflight.get() + 1);
+                    }
+                    self.call_meters.insert(id, ms);
+                }
                 self.stats.max_inflight = self.stats.max_inflight.max(self.inflight);
                 let f = &mut self.fibers[fid as usize];
                 f.state = State::Waiting;
@@ -995,16 +1179,32 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     /// which cancels the scope's fibers. Returns true when fiber `fid` runs
     /// in a failed scope and must not continue.
     fn charge(&mut self, fid: u32, u: Usage) -> Result<bool, RunError> {
-        let f = &self.fibers[fid as usize];
-        if f.meters.is_empty() {
+        let meters = &self.fibers[fid as usize].meters;
+        if meters.is_empty() {
             return Ok(false);
         }
-        let meters = f.meters.clone();
+        let mut trigger = false;
+        for m in meters {
+            m.add_usage(&u);
+            if m.failed.get().is_some() || m.exceeded().is_some() {
+                trigger = true;
+            }
+        }
+        if trigger {
+            return self.charge_failed(fid);
+        }
+        Ok(false)
+    }
+
+    /// Slow path when any meter of `fid` is already failed or just crossed a
+    /// limit: fails scopes outermost-first, wakes awaiters, or traps on a
+    /// run-level limit.
+    #[cold]
+    #[inline(never)]
+    fn charge_failed(&mut self, fid: u32) -> Result<bool, RunError> {
+        let meters = self.fibers[fid as usize].meters.clone();
         let mut stop = false;
         for m in &meters {
-            let mut used = m.used.get();
-            used.add(&u);
-            m.used.set(used);
             if m.failed.get().is_none() {
                 if let Some(tag) = m.exceeded() {
                     match m.kind {
@@ -1045,12 +1245,54 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
     /// Steps counted in a turn's preemption counter, charged when the turn
     /// ends (or at the slice limit, a checkpoint boundary).
+    #[inline(never)]
     fn charge_steps(&mut self, fid: u32, n: u32) -> Result<bool, RunError> {
         if n == 0 {
             return Ok(false);
         }
         self.stats.steps = self.stats.steps.saturating_add(n as u64);
-        self.charge(fid, Usage { steps: n as u64, ..Usage::default() })
+        if self.fibers[fid as usize].meters.is_empty() {
+            return Ok(false);
+        }
+        self.charge_steps_meters(fid, n)
+    }
+
+    #[inline(never)]
+    fn charge_steps_meters(&mut self, fid: u32, n: u32) -> Result<bool, RunError> {
+        let meters = &self.fibers[fid as usize].meters;
+        let add = n as u64;
+        let mut trigger = false;
+        for m in meters {
+            trigger |= m.add_steps(add);
+        }
+        if trigger {
+            return self.charge_failed(fid);
+        }
+        Ok(false)
+    }
+
+    /// Fiber `fid` runs under a `max_alloc_bytes` limit (its own scope, an
+    /// enclosing one or the run's).
+    #[inline]
+    fn alloc_metered(&self, fid: u32) -> bool {
+        self.alloc_limits && self.fibers[fid as usize].meters.iter().any(|m| m.limits.max_alloc_bytes.is_some())
+    }
+
+    /// Charge `bytes` about to be allocated by fiber `fid`, before allocating,
+    /// so a scope fails instead of the process running out of memory. Returns
+    /// true when the fiber's scope failed and it must not continue.
+    #[inline(never)]
+    fn charge_alloc(&mut self, fid: u32, bytes: usize) -> Result<bool, RunError> {
+        let meters = &self.fibers[fid as usize].meters;
+        let add = bytes as u64;
+        let mut trigger = false;
+        for m in meters {
+            trigger |= m.add_alloc(add);
+        }
+        if trigger {
+            return self.charge_failed(fid);
+        }
+        Ok(false)
     }
 
     fn trace_of(&self, frames: &[Frame], pc_now: usize) -> Vec<String> {
@@ -1108,7 +1350,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     fn exec_inner(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops_out: &mut u64) -> Result<Step, RunError> {
         let mut ops: u64 = 0;
         let mut slice = 0;
-        let r = if self.native.is_empty() || self.alloc_ok.is_some() {
+        // Allocation metering lives in the interpreter; machine code does not
+        // charge, so a fiber under a memory limit runs interpreted.
+        let r = if self.native.is_empty() || self.alloc_metered(fid) || self.alloc_ok.is_some() {
             self.exec_loop::<MODE_INTERP>(fid, stack, frames, &mut ops, &mut slice)
         } else {
             self.exec_mixed(fid, stack, frames, &mut ops, &mut slice)
@@ -1116,9 +1360,12 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         *ops_out = ops;
         let r = r?;
         // Steps of this turn not yet charged at a slice limit.
-        if self.charge_steps(fid, slice)? {
-            if let Step::Suspend = r {
-                self.stop_fiber(fid);
+        if slice != 0 {
+            self.stats.steps = self.stats.steps.saturating_add(slice as u64);
+            if !self.fibers[fid as usize].meters.is_empty() && self.charge_steps_meters(fid, slice)? {
+                if let Step::Suspend = r {
+                    self.stop_fiber(fid);
+                }
             }
         }
         Ok(r)
@@ -1294,7 +1541,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     self.durable_spawn(fid, c);
                 }
                 // Same as the interpreter: the child charges every budget
-                // scope of its parent.
+                // scope of its parent (0.4 missed this on machine code, so
+                // spawned work escaped scope limits under Cranelift).
                 if !self.fibers[fid as usize].meters.is_empty() {
                     let ms = self.fibers[fid as usize].meters.clone();
                     self.fibers[c as usize].meters = ms;
@@ -1402,7 +1650,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             Op::Extern(ei, argc) => {
                 frames.last_mut().unwrap().pc = pc as usize + 1;
                 let args = stack.split_off(stack.len() - argc as usize);
-                if self.budget.max_parallel.is_some_and(|m| self.inflight >= m) {
+                if !self.has_slot(fid) {
                     self.deferred.push_back((fid, ei, args));
                     self.stats.deferred += 1;
                     let f = &mut self.fibers[fid as usize];
@@ -1467,12 +1715,401 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         0
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_profile(&mut self, frames: &[Frame], func: &zal_ir::Function, pc: usize, op: Op, ops: &mut u64) {
+        *ops += 1;
+        let p = self.profile.as_mut().unwrap();
+        let fi = frames.last().unwrap().func;
+        let name = format!("{:?}", op);
+        let kind = name.split('(').next().unwrap_or("").to_string();
+        *p.entry((fi, kind.clone())).or_insert(0) += 1;
+        // Op pairs within straight-line code, for superinstruction selection.
+        if pc + 1 < func.code.len() {
+            let next = format!("{:?}", func.code[pc + 1]);
+            let nk = next.split('(').next().unwrap_or("").to_string();
+            *p.entry((u32::MAX, format!("{kind} > {nk}"))).or_insert(0) += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_slow(&mut self, fid: u32, n: u32) -> Result<bool, RunError> {
+        if self.charge_steps(fid, n)? {
+            self.stop_fiber(fid);
+            return Ok(true);
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return trap(format!("budget exceeded: timeout of {} ms", self.budget.timeout_ms.unwrap_or(0)));
+        }
+        if let Some(m) = self.interrupted() {
+            return trap(m);
+        }
+        self.fire_due_timers();
+        if !self.ready.is_empty() {
+            // Fair preemption so one busy loop cannot starve sibling tasks.
+            self.fibers[fid as usize].state = State::Ready;
+            self.ready.push_back(fid);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn op_add_slow(&mut self, fid: u32, stack: &mut Vec<Value>, alloc_metered: bool) -> Result<bool, RunError> {
+        let b = stack.pop().unwrap();
+        let a = stack.pop().unwrap();
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => match x.checked_add(y) {
+                Some(r) => stack.push(Value::Int(r)),
+                None => return Err(fail_str("integer overflow in +")),
+            },
+            (Value::Dur(x), Value::Dur(y)) => stack.push(Value::Dur(x.saturating_add(y))),
+            (Value::Str(x), Value::Str(y)) => {
+                let total = x.len() + y.len();
+                if !self.alloc_allowed(total) {
+                    return Err(fail_fmt(format_args!("out of memory: string of {total} bytes exceeds the run's memory limit")));
+                }
+                if alloc_metered && self.charge_alloc(fid, total)? {
+                    return Ok(true);
+                }
+                let s = if x.is_empty() {
+                    y
+                } else if y.is_empty() {
+                    x
+                } else {
+                    value::concat_str2(&x, &y)
+                };
+                stack.push(Value::Str(s));
+            }
+            (a, b) => return Err(fail_fmt(format_args!("internal: cannot add {a} and {b}"))),
+        }
+        Ok(false)
+    }
+
+    /// Out-of-line handler for scheduling, blocking, allocation-heavy, and
+    /// cold ops so `exec_loop` stays compact inside the L1 instruction cache.
+    #[inline(never)]
+    fn exec_other(
+        &mut self,
+        fid: u32,
+        op: Op,
+        stack: &mut Vec<Value>,
+        frames: &mut Vec<Frame>,
+        pc: &mut usize,
+        slice: &mut u32,
+        alloc_metered: bool,
+    ) -> Result<Option<Step>, RunError> {
+        let prog = self.prog;
+        macro_rules! save {
+            () => {
+                frames.last_mut().unwrap().pc = *pc;
+            };
+        }
+        macro_rules! stop_here {
+            () => {{
+                save!();
+                self.stop_fiber(fid);
+                return Ok(Some(Step::Suspend));
+            }};
+        }
+        macro_rules! alloc {
+            ($n:expr) => {{
+                if alloc_metered && self.charge_alloc(fid, $n)? {
+                    stop_here!();
+                }
+            }};
+        }
+        macro_rules! flush_steps {
+            () => {{
+                let n = *slice;
+                *slice = 0;
+                if self.charge_steps(fid, n)? {
+                    stop_here!();
+                }
+            }};
+        }
+        macro_rules! suspend_here {
+            () => {{
+                // Re-execute this op on wake.
+                frames.last_mut().unwrap().pc = *pc - 1;
+                let f = &mut self.fibers[fid as usize];
+                f.state = State::Waiting;
+                f.wait = Wait::Reexec;
+                return Ok(Some(Step::Suspend));
+            }};
+        }
+        macro_rules! fail {
+            ($($t:tt)*) => {{
+                save!();
+                return Err(fail_fmt(format_args!($($t)*)));
+            }};
+        }
+
+        match op {
+            Op::Extern(ei, argc) => {
+                save!();
+                let args = stack.split_off(stack.len() - argc as usize);
+                if !self.has_slot(fid) {
+                    self.deferred.push_back((fid, ei, args));
+                    self.stats.deferred += 1;
+                    let f = &mut self.fibers[fid as usize];
+                    f.state = State::Waiting;
+                    f.wait = Wait::Slot;
+                    return Ok(Some(Step::Suspend));
+                }
+                match self.issue(fid, ei, args)? {
+                    Some(v) => stack.push(v),
+                    None => return Ok(Some(Step::Suspend)),
+                }
+            }
+            Op::ConcatN(n) => {
+                let at = stack.len() - n as usize;
+                let mut total = 0;
+                for v in &stack[at..] {
+                    match v {
+                        Value::Str(x) => total += x.len(),
+                        v => fail!("internal: concat of {v}"),
+                    }
+                }
+                if !self.alloc_allowed(total) {
+                    fail!("out of memory: string of {total} bytes exceeds the run's memory limit");
+                }
+                alloc!(total);
+                let out = value::concat_str_values(&stack[at..], total);
+                stack.truncate(at);
+                stack.push(Value::Str(out));
+            }
+            Op::Spawn(fi, argc) => {
+                let c = self.spawn_from(fi, stack, argc as usize);
+                self.fibers[fid as usize].children.push(c);
+                if self.durable.is_some() {
+                    self.durable_spawn(fid, c);
+                }
+                if !self.fibers[fid as usize].meters.is_empty() {
+                    let ms = self.fibers[fid as usize].meters.clone();
+                    self.fibers[c as usize].meters = ms;
+                }
+                stack.push(Value::Task(c));
+                // A started task is a step like a call: a task that only
+                // starts tasks would otherwise never count.
+                save!();
+                if self.charge_steps(fid, 1)? {
+                    stop_here!();
+                }
+            }
+            Op::BudgetSpawn(fi, argc) => {
+                let c = self.spawn_from(fi, stack, argc as usize);
+                self.fibers[fid as usize].children.push(c);
+                if self.durable.is_some() {
+                    self.durable_spawn(fid, c);
+                }
+                let limits = prog.functions[fi as usize].budget.clone().unwrap_or_default();
+                let deadline = limits.timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms.max(0) as u64)));
+                let mut ms = self.fibers[fid as usize].meters.clone();
+                ms.push(Rc::new(Meter::new(MeterKind::Scope(c), limits, deadline)));
+                self.fibers[c as usize].meters = ms;
+                stack.push(Value::Task(c));
+                save!();
+                if self.charge_steps(fid, 1)? {
+                    stop_here!();
+                }
+            }
+            Op::BudgetAwait => {
+                if self.fibers[fid as usize].meters.iter().any(|m| m.failed.get().is_some()) {
+                    stop_here!();
+                }
+                let c = self.task_of(stack.last().unwrap())?;
+                // The scope's own meter; checkpoint meters of the scope's fiber may sit above it.
+                let Some(m) = self.fibers[c as usize].meters.iter().rev().find(|m| m.kind == MeterKind::Scope(c)).cloned() else {
+                    fail!("internal: budget scope without a meter");
+                };
+                let st = self.fibers[c as usize].state;
+                let now = Instant::now();
+                if m.failed.get().is_none() && st != State::Done && m.deadline.is_some_and(|d| now >= d) {
+                    m.failed.set(Some(0));
+                }
+                let f = &mut self.fibers[fid as usize];
+                if let Some(tag) = m.failed.get() {
+                    f.deadline = None;
+                    f.gen += 1;
+                    self.cancel_tree(c)?;
+                    stack.pop();
+                    stack.push(Value::Variant(1, Some(Rc::new(Value::Variant(tag, None)))));
+                } else if st == State::Done {
+                    f.deadline = None;
+                    f.gen += 1;
+                    stack.pop();
+                    let v = self.fibers[c as usize].result.clone().unwrap_or(Value::Unit);
+                    stack.push(Value::Variant(0, Some(Rc::new(v))));
+                } else if st == State::Cancelled {
+                    fail!("budget scope was cancelled");
+                } else {
+                    if let (Some(d), None) = (m.deadline, f.deadline) {
+                        f.deadline = Some(d);
+                        self.timers.push(Reverse((d, fid, f.gen)));
+                    }
+                    self.add_awaiter(c, fid);
+                    suspend_here!();
+                }
+            }
+            Op::RetryTick => {
+                self.stats.retries += 1;
+                if self.charge(fid, Usage { retries: 1, ..Usage::default() })? {
+                    stop_here!();
+                }
+            }
+            Op::Await => {
+                let c = self.task_of(stack.last().unwrap())?;
+                match self.fibers[c as usize].state {
+                    State::Done => {
+                        stack.pop();
+                        stack.push(self.fibers[c as usize].result.clone().unwrap_or(Value::Unit));
+                    }
+                    State::Cancelled => fail!("awaited a cancelled task"),
+                    _ => {
+                        self.add_awaiter(c, fid);
+                        suspend_here!();
+                    }
+                }
+            }
+            Op::AwaitAll(n) => {
+                let at = stack.len() - n as usize;
+                let mut blocked = None;
+                for h in &stack[at..] {
+                    let c = self.task_of(h)?;
+                    match self.fibers[c as usize].state {
+                        State::Done => {}
+                        State::Cancelled => fail!("awaited a cancelled task"),
+                        _ => {
+                            blocked = Some(c);
+                            break;
+                        }
+                    }
+                }
+                if let Some(c) = blocked {
+                    self.add_awaiter(c, fid);
+                    suspend_here!();
+                }
+                let hs = stack.split_off(at);
+                let vs = hs.iter().map(|h| self.fibers[self.task_of(h).unwrap() as usize].result.clone().unwrap_or(Value::Unit)).collect();
+                stack.push(Value::Tuple(vs));
+            }
+            Op::Race(n) => {
+                let at = stack.len() - n as usize;
+                let hs: Vec<u32> = stack[at..].iter().map(|h| self.task_of(h)).collect::<Result<_, _>>()?;
+                match hs.iter().find(|c| self.fibers[**c as usize].state == State::Done) {
+                    Some(&w) => {
+                        let v = self.fibers[w as usize].result.clone().unwrap_or(Value::Unit);
+                        for &c in &hs {
+                            if c != w {
+                                self.cancel_tree(c)?;
+                            }
+                        }
+                        stack.truncate(at);
+                        stack.push(v);
+                    }
+                    None => {
+                        if hs.iter().all(|c| self.fibers[*c as usize].state == State::Cancelled) {
+                            fail!("every racing task was cancelled");
+                        }
+                        for &c in &hs {
+                            self.add_awaiter(c, fid);
+                        }
+                        suspend_here!();
+                    }
+                }
+            }
+            Op::AwaitTimeout => {
+                let ms = match stack.last() {
+                    Some(Value::Dur(ms)) => *ms,
+                    _ => fail!("internal: timeout without duration"),
+                };
+                let c = self.task_of(&stack[stack.len() - 2])?;
+                let st = self.fibers[c as usize].state;
+                let now = Instant::now();
+                let f = &mut self.fibers[fid as usize];
+                if st == State::Done {
+                    f.deadline = None;
+                    f.gen += 1;
+                    stack.truncate(stack.len() - 2);
+                    let v = self.fibers[c as usize].result.clone().unwrap_or(Value::Unit);
+                    stack.push(Value::Variant(1, Some(Rc::new(v))));
+                } else if st == State::Cancelled || f.deadline.is_some_and(|d| now >= d) {
+                    f.deadline = None;
+                    f.gen += 1;
+                    self.cancel_tree(c)?;
+                    stack.truncate(stack.len() - 2);
+                    stack.push(Value::Variant(0, None));
+                } else {
+                    if f.deadline.is_none() {
+                        if let Some(d) = now.checked_add(Duration::from_millis(ms.max(0) as u64)) {
+                            f.deadline = Some(d);
+                            self.timers.push(Reverse((d, fid, f.gen)));
+                        }
+                    }
+                    self.add_awaiter(c, fid);
+                    suspend_here!();
+                }
+            }
+            Op::Trap => {
+                let m = stack.pop().unwrap();
+                fail!("{m}");
+            }
+            Op::CkptEnter(g) => {
+                if self.metered && self.durable.is_some() {
+                    flush_steps!();
+                }
+                let name = stack.pop().unwrap();
+                match self.ckpt_enter(fid, &name, g) {
+                    Ok((v, hit, used)) => {
+                        stack.push(v);
+                        stack.push(Value::Bool(hit));
+                        // A replayed checkpoint costs what it cost when it ran.
+                        if !used.is_zero() {
+                            self.stats.steps = self.stats.steps.saturating_add(used.steps);
+                            self.calls_replayed = self.calls_replayed.saturating_add(used.tool_calls);
+                            if self.charge(fid, used)? {
+                                stop_here!();
+                            }
+                        }
+                    }
+                    Err(m) => fail!("{m}"),
+                }
+            }
+            Op::CkptLeave(g) => {
+                if self.metered && self.durable.is_some() {
+                    flush_steps!();
+                }
+                let v = stack.pop().unwrap();
+                let key = stack.pop().unwrap();
+                if let Err(m) = self.ckpt_leave(fid, &key, &v, g) {
+                    fail!("{m}");
+                }
+                stack.push(v);
+            }
+            Op::Builtin(b, argc) => {
+                if let Some(step) = self.builtin(fid, b, argc, stack, alloc_metered)? {
+                    match step {
+                        BuiltinStep::Block => suspend_here!(),
+                        BuiltinStep::Stop => stop_here!(),
+                        BuiltinStep::Fail(m) => fail!("{m}"),
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(None)
+    }
+
     #[allow(unsafe_code)]
     #[cfg_attr(feature = "profiling", inline(never))]
     fn exec_loop<const MODE: u8>(&mut self, fid: u32, stack: &mut Vec<Value>, frames: &mut Vec<Frame>, ops_out: &mut u64, slice_io: &mut u32) -> Result<Step, RunError> {
         let prog = self.prog;
         let fr = frames.last().unwrap();
         let mut func = &prog.functions[fr.func as usize];
+        let mut code: *const Op = func.code.as_ptr();
+        let consts: *const Value = self.consts.as_ptr();
         let mut pc = fr.pc;
         let mut base = fr.base;
         let mut slice: u32 = *slice_io;
@@ -1481,12 +2118,50 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         // Hot-loop state kept in locals so the compiler can hold it in registers.
         let profiling = self.profile.is_some();
         let ops = ops_out;
+        let alloc_metered = self.alloc_metered(fid);
 
+        // Register-cached stack pointers: verified bytecode never underflows or
+        // exceeds the frame's reserved capacity. Keep `stack.len() == 0` while
+        // `sp` owns live slots so an unexpected panic cannot double-drop popped
+        // values; `sync_sp!()` restores `stack.len()` before any helper or exit.
+        let mut stack_base: *mut Value = stack.as_mut_ptr();
+        let mut sp: *mut Value = unsafe { stack_base.add(stack.len()) };
+        let mut base_ptr: *mut Value = unsafe { stack_base.add(base) };
+        unsafe {
+            stack.set_len(0);
+        }
+
+        macro_rules! sync_sp {
+            () => {{
+                #[allow(unused_unsafe)]
+                let len = unsafe { sp.offset_from(stack_base) as usize };
+                debug_assert!(len <= stack.capacity());
+                #[allow(unused_unsafe)]
+                unsafe {
+                    stack.set_len(len);
+                }
+            }};
+        }
+        macro_rules! reload_sp {
+            () => {{
+                stack_base = stack.as_mut_ptr();
+                #[allow(unused_unsafe)]
+                unsafe {
+                    sp = stack_base.add(stack.len());
+                    base_ptr = stack_base.add(base);
+                    stack.set_len(0);
+                }
+            }};
+        }
         macro_rules! save {
-            () => {
-                frames.last_mut().unwrap().pc = pc;
+            () => {{
+                sync_sp!();
+                #[allow(unused_unsafe)]
+                unsafe {
+                    frames.last_mut().unwrap_unchecked().pc = pc;
+                }
                 *slice_io = slice;
-            };
+            }};
         }
         // The fiber runs in a failed budget scope: park it for cancellation.
         macro_rules! stop_here {
@@ -1496,94 +2171,33 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 return Ok(Step::Suspend);
             }};
         }
-        // Charge the steps counted so far (checkpoint boundaries of IR v3
-        // programs, so a checkpoint's journaled usage is exact).
-        macro_rules! flush_steps {
-            () => {{
-                let n = slice;
-                slice = 0;
-                *slice_io = 0;
-                if self.charge_steps(fid, n)? {
-                    stop_here!();
+        // Charge an allocation of `$n` bytes before making it (0.5 memory budgets).
+        macro_rules! alloc {
+            ($n:expr) => {{
+                if alloc_metered {
+                    match self.charge_alloc(fid, $n) {
+                        Ok(false) => {}
+                        Ok(true) => stop_here!(),
+                        Err(e) => {
+                            save!();
+                            return Err(e);
+                        }
+                    }
                 }
             }};
         }
-        macro_rules! suspend_here {
-            () => {{
-                // Re-execute this op on wake.
-                *slice_io = slice;
-                frames.last_mut().unwrap().pc = pc - 1;
-                let f = &mut self.fibers[fid as usize];
-                f.state = State::Waiting;
-                f.wait = Wait::Reexec;
-                return Ok(Step::Suspend);
+        macro_rules! fail_s {
+            ($msg:expr) => {{
+                save!();
+                return Err(fail_str($msg));
             }};
         }
         macro_rules! fail {
             ($($t:tt)*) => {{
                 save!();
-                return trap(format!($($t)*));
+                return Err(fail_fmt(format_args!($($t)*)));
             }};
         }
-        // Unchecked operand stack: the IR verifier proved depth bounds and the
-        // frame reserved `max_stack` slots, so these never leave the buffer.
-        macro_rules! pop {
-            () => {{
-                debug_assert!(!stack.is_empty());
-                unsafe {
-                    let l = stack.len() - 1;
-                    stack.set_len(l);
-                    stack.as_ptr().add(l).read()
-                }
-            }};
-        }
-        macro_rules! push {
-            ($v:expr) => {{
-                let v = $v;
-                debug_assert!(stack.len() < stack.capacity());
-                unsafe {
-                    let l = stack.len();
-                    stack.as_mut_ptr().add(l).write(v);
-                    stack.set_len(l + 1);
-                }
-            }};
-        }
-        macro_rules! local {
-            ($s:expr) => {{
-                debug_assert!(base + ($s as usize) < stack.len());
-                unsafe { stack.get_unchecked_mut(base + $s as usize) }
-            }};
-        }
-        macro_rules! int2 {
-            ($f:expr, $name:expr) => {{
-                let b = pop!();
-                let a = pop!();
-                match (a, b) {
-                    (Value::Int(x), Value::Int(y)) => match $f(x, y) {
-                        Some(r) => push!(Value::Int(r)),
-                        None => fail!("integer {} overflow or division by zero", $name),
-                    },
-                    (Value::Dur(x), Value::Dur(y)) => match $f(x, y) {
-                        Some(r) => push!(Value::Dur(r)),
-                        None => fail!("duration {} overflow", $name),
-                    },
-                    (a, b) => fail!("internal: bad operands {a} {b}"),
-                }
-            }};
-        }
-        macro_rules! cmp {
-            ($op:tt) => {{
-                let b = pop!();
-                let a = pop!();
-                let r = match (&a, &b) {
-                    (Value::Int(x), Value::Int(y)) | (Value::Dur(x), Value::Dur(y)) => x $op y,
-                    (Value::Str(x), Value::Str(y)) => x $op y,
-                    _ => fail!("internal: cannot compare {a} and {b}"),
-                };
-                push!(Value::Bool(r));
-            }};
-        }
-
         // Budget deadline and fair preemption are checked on loop back-edges
         // and calls only: every unbounded turn passes one of them (chains of
         // tasks are many turns; the scheduler checks the clock there), and
@@ -1594,27 +2208,22 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if slice >= SLICE {
                     let n = slice;
                     slice = 0;
-                    if self.charge_steps(fid, n)? {
-                        stop_here!();
+                    sync_sp!();
+                    #[allow(unused_unsafe)]
+                    unsafe {
+                        frames.last_mut().unwrap_unchecked().pc = pc;
                     }
-                    if self.deadline.is_some_and(|d| Instant::now() >= d) {
-                        fail!("budget exceeded: timeout of {} ms", self.budget.timeout_ms.unwrap_or(0));
-                    }
-                    if let Some(m) = self.interrupted() {
-                        fail!("{m}");
-                    }
-                    self.fire_due_timers();
-                    if !self.ready.is_empty() {
-                        // Fair preemption so one busy loop cannot starve sibling tasks.
-                        save!();
-                        self.fibers[fid as usize].state = State::Ready;
-                        self.ready.push_back(fid);
+                    *slice_io = 0;
+                    if self.tick_slow(fid, n)? {
                         return Ok(Step::Suspend);
+                    }
+                    #[allow(unused_unsafe)]
+                    unsafe {
+                        stack.set_len(0);
                     }
                 }
             };
         }
-
         // Every taken backward branch counts as a tick, conditional ones too:
         // jump threading can turn a loop's back edge into a conditional jump,
         // and a crafted IR loop must not escape the timeout either.
@@ -1628,670 +2237,701 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 }
             }};
         }
+        macro_rules! int_arith {
+            ($checked:ident, $op_val:expr) => {{
+                let a = unsafe { sp.sub(2) };
+                let b = unsafe { sp.sub(1) };
+                if let (Value::Int(x), Value::Int(y)) = unsafe { (&*a, &*b) } {
+                    if let Some(r) = x.$checked(*y) {
+                        unsafe {
+                            a.write(Value::Int(r));
+                            sp = b;
+                        }
+                    } else {
+                        if let Err(e) = unsafe { op_arith_slow(a, b, $op_val) } {
+                            save!();
+                            return Err(e);
+                        }
+                        sp = b;
+                    }
+                } else {
+                    if let Err(e) = unsafe { op_arith_slow(a, b, $op_val) } {
+                        save!();
+                        return Err(e);
+                    }
+                    sp = b;
+                }
+            }};
+        }
+        macro_rules! int_cmp {
+            ($cmp:tt, $op_val:expr) => {{
+                let a = unsafe { sp.sub(2) };
+                let b = unsafe { sp.sub(1) };
+                if let (Value::Int(x), Value::Int(y)) = unsafe { (&*a, &*b) } {
+                    let r = *x $cmp *y;
+                    unsafe {
+                        a.write(Value::Bool(r));
+                        sp = b;
+                    }
+                } else {
+                    if let Err(e) = unsafe { op_cmp_slow(a, b, $op_val) } {
+                        save!();
+                        return Err(e);
+                    }
+                    sp = b;
+                }
+            }};
+        }
 
         loop {
-            let op = func.code[pc];
+            debug_assert!(pc < func.code.len());
+            // SAFETY: `Program::verify` guarantees `pc < func.code.len()`.
+            let op = unsafe { *code.add(pc) };
+            #[cfg(debug_assertions)]
+            debug_check_op(op, func, stack_base as usize, base_ptr as usize, sp as usize, stack.capacity());
             if profiling {
-                *ops += 1;
-                let p = self.profile.as_mut().unwrap();
-                let fi = frames.last().unwrap().func;
-                let name = format!("{:?}", op);
-                let kind = name.split('(').next().unwrap_or("").to_string();
-                *p.entry((fi, kind.clone())).or_insert(0) += 1;
-                // Op pairs within straight-line code, for superinstruction selection.
-                if pc + 1 < func.code.len() {
-                    let next = format!("{:?}", func.code[pc + 1]);
-                    let nk = next.split('(').next().unwrap_or("").to_string();
-                    *p.entry((u32::MAX, format!("{kind} > {nk}"))).or_insert(0) += 1;
-                }
+                self.record_profile(frames, func, pc, op, ops);
             }
             pc += 1;
             match op {
-                Op::Const(i) => push!(self.consts[i as usize].clone()),
-                Op::Unit => push!(Value::Unit),
-                Op::LoadLocal(s) => push!(local!(s).clone()),
-                Op::TakeLocal(s) => {
-                    let v = std::mem::replace(local!(s), Value::Unit);
-                    push!(v);
-                }
-                Op::StoreLocal(s) => {
-                    let v = pop!();
-                    *local!(s) = v;
-                }
-                Op::Pop => {
-                    pop!();
-                }
-                Op::Add => {
-                    let b = pop!();
-                    let a = pop!();
-                    match (a, b) {
-                        (Value::Int(x), Value::Int(y)) => match x.checked_add(y) {
-                            Some(r) => push!(Value::Int(r)),
-                            None => fail!("integer overflow in +"),
-                        },
-                        (Value::Dur(x), Value::Dur(y)) => push!(Value::Dur(x.saturating_add(y))),
-                        (Value::Str(x), Value::Str(y)) => {
-                            if !self.alloc_allowed(x.len() + y.len()) {
-                                fail!("out of memory: string of {} bytes exceeds the run's memory limit", x.len() + y.len());
-                            }
-                            let mut s = String::with_capacity(x.len() + y.len());
-                            s.push_str(&x);
-                            s.push_str(&y);
-                            push!(Value::Str(Rc::from(s)));
+                Op::Const(i) => unsafe {
+                    debug_assert!((i as usize) < self.consts.len());
+                    value::clone_into(sp, consts.add(i as usize));
+                    sp = sp.add(1);
+                },
+                Op::Unit => unsafe {
+                    sp.write(Value::Unit);
+                    sp = sp.add(1);
+                },
+                Op::LoadLocal(s) => unsafe {
+                    value::clone_into(sp, base_ptr.add(s as usize));
+                    sp = sp.add(1);
+                },
+                Op::TakeLocal(s) => unsafe {
+                    let l = base_ptr.add(s as usize);
+                    sp.write(l.replace(Value::Unit));
+                    sp = sp.add(1);
+                },
+                Op::StoreLocal(s) => unsafe {
+                    sp = sp.sub(1);
+                    value::assign_fast(base_ptr.add(s as usize), sp.read());
+                },
+                Op::Pop => unsafe {
+                    sp = sp.sub(1);
+                    value::drop_fast(sp);
+                },
+                Op::Add => unsafe {
+                    let a = sp.sub(2);
+                    let b = sp.sub(1);
+                    if let (Value::Int(x), Value::Int(y)) = (&*a, &*b) {
+                        if let Some(r) = x.checked_add(*y) {
+                            a.write(Value::Int(r));
+                            sp = b;
+                        } else {
+                            fail_s!("integer overflow in +");
                         }
-                        (a, b) => fail!("internal: cannot add {a} and {b}"),
+                    } else {
+                        sync_sp!();
+                        let stop = match self.op_add_slow(fid, stack, alloc_metered) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                frames.last_mut().unwrap_unchecked().pc = pc;
+                                *slice_io = slice;
+                                return Err(e);
+                            }
+                        };
+                        reload_sp!();
+                        if stop {
+                            stop_here!();
+                        }
                     }
-                }
-                Op::Sub => int2!(i64::checked_sub, "-"),
-                Op::Mul => int2!(i64::checked_mul, "*"),
-                Op::Div => int2!(i64::checked_div, "/"),
-                Op::Mod => int2!(i64::checked_rem, "%"),
-                Op::Neg => match pop!() {
-                    Value::Int(x) => push!(Value::Int(x.checked_neg().unwrap_or(i64::MIN))),
-                    Value::Dur(x) => push!(Value::Dur(-x)),
-                    v => fail!("internal: cannot negate {v}"),
                 },
-                Op::Not => match pop!() {
-                    Value::Bool(b) => push!(Value::Bool(!b)),
-                    v => fail!("internal: `!` on {v}"),
+                Op::Sub => int_arith!(checked_sub, Op::Sub),
+                Op::Mul => int_arith!(checked_mul, Op::Mul),
+                Op::Div => int_arith!(checked_div, Op::Div),
+                Op::Mod => int_arith!(checked_rem, Op::Mod),
+                Op::Neg => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Int(x) => tp.write(Value::Int(x.checked_neg().unwrap_or(i64::MIN))),
+                        Value::Dur(x) => tp.write(Value::Dur(-*x)),
+                        v => fail!("internal: cannot negate {v}"),
+                    }
                 },
-                Op::Eq => {
-                    let b = pop!();
-                    let a = pop!();
-                    push!(Value::Bool(a == b));
-                }
-                Op::Ne => {
-                    let b = pop!();
-                    let a = pop!();
-                    push!(Value::Bool(a != b));
-                }
-                Op::Lt => cmp!(<),
-                Op::Le => cmp!(<=),
-                Op::Gt => cmp!(>),
-                Op::Ge => cmp!(>=),
+                Op::Not => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Bool(b) => tp.write(Value::Bool(!*b)),
+                        v => fail!("internal: `!` on {v}"),
+                    }
+                },
+                Op::Eq => unsafe {
+                    let a = sp.sub(2);
+                    let b = sp.sub(1);
+                    if let (Value::Int(x), Value::Int(y)) = (&*a, &*b) {
+                        a.write(Value::Bool(*x == *y));
+                    } else {
+                        op_eq_slow(a, b, true);
+                    }
+                    sp = b;
+                },
+                Op::Ne => unsafe {
+                    let a = sp.sub(2);
+                    let b = sp.sub(1);
+                    if let (Value::Int(x), Value::Int(y)) = (&*a, &*b) {
+                        a.write(Value::Bool(*x != *y));
+                    } else {
+                        op_eq_slow(a, b, false);
+                    }
+                    sp = b;
+                },
+                Op::Lt => int_cmp!(<, Op::Lt),
+                Op::Le => int_cmp!(<=, Op::Le),
+                Op::Gt => int_cmp!(>, Op::Gt),
+                Op::Ge => int_cmp!(>=, Op::Ge),
                 Op::Jump(t) => {
-                    let back = (t as usize) < pc;
-                    pc = t as usize;
+                    let t = t as usize;
+                    let back = t < pc;
+                    pc = t;
                     if back {
                         tick!();
                     }
                 }
-                Op::JumpIfFalse(t) => {
-                    if let Value::Bool(false) = pop!() {
-                        goto!(t);
+                Op::JumpIfFalse(t) => unsafe {
+                    sp = sp.sub(1);
+                    if let Value::Bool(b) = *sp {
+                        if !b {
+                            goto!(t);
+                        }
+                    } else {
+                        value::drop_fast(sp);
                     }
-                }
-                Op::JumpIfTrue(t) => {
-                    if let Value::Bool(true) = pop!() {
-                        goto!(t);
+                },
+                Op::JumpIfTrue(t) => unsafe {
+                    sp = sp.sub(1);
+                    if let Value::Bool(b) = *sp {
+                        if b {
+                            goto!(t);
+                        }
+                    } else {
+                        value::drop_fast(sp);
                     }
-                }
-                Op::Call(fi, argc) => {
-                    save!();
-                    let callee = &prog.functions[fi as usize];
-                    let nb = stack.len() - argc as usize;
-                    stack.resize(nb + (callee.locals as usize).max(argc as usize), Value::Unit);
-                    stack.reserve(self.max_stack[fi as usize] as usize + 1);
-                    frames.push(Frame { func: fi, pc: 0, base: nb });
+                },
+                Op::Call(fi, argc) => unsafe {
+                    let callee = prog.functions.get_unchecked(fi as usize);
+                    let locals = callee.locals as usize;
+                    let need = *self.max_stack.get_unchecked(fi as usize) as usize + 1;
+                    let cur_sp = sp.offset_from(stack_base) as usize;
+                    let nb = cur_sp - argc as usize;
+                    let want = nb + locals.max(argc as usize);
+                    if want + need > stack.capacity() {
+                        stack.set_len(cur_sp);
+                        grow_stack(stack, want + need);
+                        stack.set_len(0);
+                        stack_base = stack.as_mut_ptr();
+                    }
+                    let mut p = stack_base.add(cur_sp);
+                    let end = stack_base.add(want);
+                    while p < end {
+                        p.write(Value::Unit);
+                        p = p.add(1);
+                    }
+                    frames.last_mut().unwrap_unchecked().pc = pc;
+                    let n = frames.len();
+                    if n == frames.capacity() {
+                        grow_frames(frames);
+                    }
+                    frames.as_mut_ptr().add(n).write(Frame { func: fi, pc: 0, base: nb });
+                    frames.set_len(n + 1);
                     func = callee;
+                    code = callee.code.as_ptr();
                     pc = 0;
                     base = nb;
+                    base_ptr = stack_base.add(nb);
+                    sp = end;
                     tick!();
-                    if frames.len() > 10_000 {
-                        fail!("call depth limit exceeded (10000 frames)");
+                    if n >= 10_000 {
+                        fail_s!("call depth limit exceeded (10000 frames)");
                     }
-                    if MODE == MODE_MIXED && self.native[fi as usize].is_some() {
+                    if MODE == MODE_MIXED && self.native.get_unchecked(fi as usize).is_some() {
+                        sync_sp!();
                         *slice_io = slice;
                         return Ok(Step::Op(ZAL_EXIT_CALL));
                     }
-                }
-                Op::Ret => {
-                    let v = pop!();
-                    stack.truncate(base);
-                    frames.pop();
-                    match frames.last() {
-                        None => {
-                            *slice_io = slice;
-                            return Ok(Step::Finished(v));
-                        }
-                        Some(fr) => {
-                            let caller = fr.func;
-                            func = &prog.functions[caller as usize];
-                            pc = fr.pc;
-                            base = fr.base;
-                            push!(v);
-                            if MODE == MODE_MIXED && self.native[caller as usize].is_some() {
-                                *slice_io = slice;
-                                return Ok(Step::Op(ZAL_EXIT_RET));
-                            }
-                        }
-                    }
-                }
-                Op::Extern(ei, argc) => {
-                    save!();
-                    let args = stack.split_off(stack.len() - argc as usize);
-                    if self.budget.max_parallel.is_some_and(|m| self.inflight >= m) {
-                        self.deferred.push_back((fid, ei, args));
-                        self.stats.deferred += 1;
-                        let f = &mut self.fibers[fid as usize];
-                        f.state = State::Waiting;
-                        f.wait = Wait::Slot;
-                        return Ok(Step::Suspend);
-                    }
-                    match self.issue(fid, ei, args)? {
-                        Some(v) => push!(v),
-                        None => return Ok(Step::Suspend),
-                    }
-                }
-                Op::MakeTuple(n) => {
-                    let xs = take_top(stack, n as usize);
-                    push!(Value::Tuple(xs));
-                }
-                Op::TupleGet(i) => match pop!() {
-                    Value::Tuple(xs) => match xs.get(i as usize) {
-                        Some(x) => push!(x.clone()),
-                        None => fail!("internal: tuple index {i}"),
-                    },
-                    v => fail!("internal: tuple access on {v}"),
                 },
-                Op::MakeRecord(n) => {
-                    let xs = take_top(stack, n as usize);
-                    push!(Value::Record(xs));
-                }
-                Op::FieldGet(i) => match pop!() {
-                    Value::Record(xs) => match xs.get(i as usize) {
-                        Some(x) => push!(x.clone()),
-                        None => fail!("internal: field index {i}"),
-                    },
-                    v => fail!("internal: field access on {v}"),
+                Op::Ret => unsafe {
+                    sp = sp.sub(1);
+                    let v = sp.read();
+                    let mut p = base_ptr;
+                    while p < sp {
+                        value::drop_fast(p);
+                        p = p.add(1);
+                    }
+                    let n = frames.len() - 1;
+                    frames.set_len(n);
+                    if n == 0 {
+                        *slice_io = slice;
+                        return Ok(Step::Finished(v));
+                    }
+                    let fr = frames.get_unchecked(n - 1);
+                    let caller = fr.func;
+                    func = prog.functions.get_unchecked(caller as usize);
+                    code = func.code.as_ptr();
+                    pc = fr.pc;
+                    base = fr.base;
+                    base_ptr.write(v);
+                    sp = base_ptr.add(1);
+                    base_ptr = stack_base.add(base);
+                    if MODE == MODE_MIXED && self.native.get_unchecked(caller as usize).is_some() {
+                        sync_sp!();
+                        *slice_io = slice;
+                        return Ok(Step::Op(ZAL_EXIT_RET));
+                    }
+                },
+                Op::MakeTuple(n) => unsafe {
+                    let k = n as usize;
+                    sp = sp.sub(k);
+                    let xs = value::rc_slice_take(sp, k);
+                    sp.write(Value::Tuple(xs));
+                    sp = sp.add(1);
+                },
+                Op::TupleGet(i) => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Tuple(xs) => match xs.get(i as usize) {
+                            Some(x) => {
+                                let v = value::clone_fast(x);
+                                value::drop_owned(tp);
+                                tp.write(v);
+                            }
+                            None => fail!("internal: tuple index {i}"),
+                        },
+                        v => fail!("internal: tuple access on {v}"),
+                    }
+                },
+                Op::MakeRecord(n) => unsafe {
+                    let k = n as usize;
+                    sp = sp.sub(k);
+                    let xs = value::rc_slice_take(sp, k);
+                    sp.write(Value::Record(xs));
+                    sp = sp.add(1);
+                },
+                Op::FieldGet(i) => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Record(xs) => match xs.get(i as usize) {
+                            Some(x) => {
+                                let v = value::clone_fast(x);
+                                value::drop_owned(tp);
+                                tp.write(v);
+                            }
+                            None => fail!("internal: field index {i}"),
+                        },
+                        v => fail!("internal: field access on {v}"),
+                    }
                 },
                 Op::MakeList(n) => {
-                    let xs = stack.split_off(stack.len() - n as usize);
-                    push!(Value::List(Rc::new(xs)));
+                    alloc!(n as usize * VALUE_BYTES);
+                    unsafe {
+                        if n == 0 {
+                            sp.write(Value::List(Rc::clone(&self.empty_list)));
+                            sp = sp.add(1);
+                        } else {
+                            let k = n as usize;
+                            sp = sp.sub(k);
+                            let mut xs = Vec::with_capacity(k);
+                            std::ptr::copy_nonoverlapping(sp, xs.as_mut_ptr(), k);
+                            xs.set_len(k);
+                            sp.write(Value::List(Rc::new(xs)));
+                            sp = sp.add(1);
+                        }
+                    }
                 }
-                Op::Index => {
-                    let i = pop!();
-                    let l = pop!();
-                    match (l, i) {
-                        (Value::List(xs), Value::Int(i)) => match usize::try_from(i).ok().and_then(|i| xs.get(i)) {
-                            Some(v) => push!(v.clone()),
-                            None => fail!("index {i} out of bounds (length {})", xs.len()),
+                Op::Index => unsafe {
+                    let lp = sp.sub(2);
+                    let ip = sp.sub(1);
+                    match (&*lp, &*ip) {
+                        (Value::List(xs), Value::Int(i)) => match usize::try_from(*i).ok().and_then(|i| xs.get(i)) {
+                            Some(elem) => {
+                                let v = value::clone_fast(elem);
+                                value::drop_owned(lp);
+                                lp.write(v);
+                                sp = ip;
+                            }
+                            None => fail!("index {} out of bounds (length {})", *i, xs.len()),
                         },
                         (l, i) => fail!("internal: index {l}[{i}]"),
                     }
-                }
-                Op::IncLocal(sl, k) => {
-                    let at = base + sl as usize;
-                    match &stack[at] {
+                },
+                Op::IncLocal(sl, k) => unsafe {
+                    let l = base_ptr.add(sl as usize);
+                    match &*l {
                         Value::Int(x) => match x.checked_add(k as i64) {
-                            Some(r) => stack[at] = Value::Int(r),
-                            None => fail!("integer overflow in +"),
+                            Some(r) => l.write(Value::Int(r)),
+                            None => fail_s!("integer overflow in +"),
                         },
                         v => fail!("internal: increment of {v}"),
                     }
-                }
-                Op::LoadLocal2(a, b) => {
-                    let x = local!(a).clone();
-                    let y = local!(b).clone();
-                    push!(x);
-                    push!(y);
-                }
-                Op::JumpIfNotLt(t) => {
-                    let b = pop!();
-                    let a = pop!();
-                    let lt = match (&a, &b) {
-                        (Value::Int(x), Value::Int(y)) | (Value::Dur(x), Value::Dur(y)) => x < y,
-                        (Value::Str(x), Value::Str(y)) => x < y,
-                        _ => fail!("internal: cannot compare {a} and {b}"),
+                },
+                Op::LoadLocal2(a, b) => unsafe {
+                    value::clone_into(sp, base_ptr.add(a as usize));
+                    value::clone_into(sp.add(1), base_ptr.add(b as usize));
+                    sp = sp.add(2);
+                },
+                Op::JumpIfNotLt(t) => unsafe {
+                    let a = sp.sub(2);
+                    let b = sp.sub(1);
+                    let lt = if let (Value::Int(x), Value::Int(y)) = (&*a, &*b) {
+                        sp = a;
+                        *x < *y
+                    } else {
+                        match op_lt_slow(a, b) {
+                            Ok(r) => {
+                                sp = a;
+                                r
+                            }
+                            Err(e) => {
+                                save!();
+                                return Err(e);
+                            }
+                        }
                     };
                     if !lt {
                         goto!(t);
                     }
-                }
-                Op::StoreLoad(sl) => {
-                    let v = stack.last().unwrap().clone();
-                    *local!(sl) = v;
-                }
-                Op::SplitTuple(n) => match pop!() {
-                    // The verifier reserved exactly n slots: any other length would
-                    // over- or underrun the unchecked stack.
-                    Value::Tuple(xs) if xs.len() != n as usize => fail!("internal: split of {}-tuple into {n}", xs.len()),
-                    Value::Tuple(xs) => value::rc_slice_each(xs, |x| push!(x)),
-                    v => fail!("internal: split of {v}"),
                 },
-                Op::JumpIfNotTag(tag, t) => {
-                    let hit = match pop!() {
-                        Value::Variant(x, _) => x == tag,
-                        Value::Bool(b) => b as u16 == tag,
+                Op::StoreLoad(sl) => unsafe {
+                    let dst = base_ptr.add(sl as usize);
+                    value::drop_fast(dst);
+                    value::clone_into(dst, sp.sub(1));
+                },
+                Op::SplitTuple(n) => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        // The verifier reserved exactly n slots: any other length would
+                        // over- or underrun the unchecked stack.
+                        Value::Tuple(xs) if xs.len() != n as usize => fail!("internal: split of {}-tuple into {n}", xs.len()),
+                        Value::Tuple(_) => {
+                            sp = tp;
+                            let Value::Tuple(xs) = tp.read() else { unreachable!() };
+                            value::rc_slice_each(xs, |x| {
+                                sp.write(x);
+                                sp = sp.add(1);
+                            });
+                        }
+                        v => fail!("internal: split of {v}"),
+                    }
+                },
+                Op::JumpIfNotTag(tag, t) => unsafe {
+                    let tp = sp.sub(1);
+                    let hit = match &*tp {
+                        Value::Variant(x, _) => {
+                            let h = *x == tag;
+                            value::drop_owned(tp);
+                            h
+                        }
+                        Value::Bool(b) => *b as u16 == tag,
                         v => fail!("internal: tag test on {v}"),
                     };
+                    sp = tp;
                     if !hit {
                         goto!(t);
                     }
-                }
-                Op::IndexLL(a, b) => {
-                    let i = match local!(b) {
-                        Value::Int(i) => *i,
-                        v => fail!("internal: index {v}"),
-                    };
-                    let v = match local!(a) {
-                        Value::List(xs) => match usize::try_from(i).ok().and_then(|i| xs.get(i)) {
-                            Some(v) => v.clone(),
-                            None => fail!("index {i} out of bounds (length {})", xs.len()),
+                },
+                Op::IndexLL(a, b) => unsafe {
+                    match (&*base_ptr.add(a as usize), &*base_ptr.add(b as usize)) {
+                        (Value::List(xs), Value::Int(i)) => match usize::try_from(*i).ok().and_then(|i| xs.get(i)) {
+                            Some(v) => {
+                                value::clone_into(sp, v);
+                                sp = sp.add(1);
+                            }
+                            None => fail!("index {} out of bounds (length {})", *i, xs.len()),
                         },
-                        v => fail!("internal: index into {v}"),
-                    };
-                    push!(v);
-                }
-                Op::LoadField(a, f) => {
-                    let v = match local!(a) {
+                        (_, Value::Int(_)) => fail!("internal: index into {}", &*base_ptr.add(a as usize)),
+                        (_, v) => fail!("internal: index {v}"),
+                    }
+                },
+                Op::LoadField(a, f) => unsafe {
+                    match &*base_ptr.add(a as usize) {
                         Value::Record(xs) => match xs.get(f as usize) {
-                            Some(x) => x.clone(),
+                            Some(x) => {
+                                value::clone_into(sp, x);
+                                sp = sp.add(1);
+                            }
                             None => fail!("internal: field index {f}"),
                         },
                         v => fail!("internal: field access on {v}"),
-                    };
-                    push!(v);
-                }
-                Op::LoadPayload(a) => {
-                    let v = match local!(a) {
-                        Value::Variant(_, Some(p)) => (**p).clone(),
-                        v => fail!("internal: payload of {v}"),
-                    };
-                    push!(v);
-                }
-                Op::MovePayload(a, b) => {
-                    let v = match local!(a) {
-                        Value::Variant(_, Some(p)) => (**p).clone(),
-                        v => fail!("internal: payload of {v}"),
-                    };
-                    *local!(b) = v;
-                }
-                Op::UnwrapOrJump(r, t) => match pop!() {
-                    Value::Variant(1, Some(p)) => *local!(r) = Rc::try_unwrap(p).unwrap_or_else(|p| (*p).clone()),
-                    Value::Variant(_, _) => goto!(t),
-                    v => fail!("internal: unwrap of {v}"),
+                    }
                 },
-                Op::MapGetJump(r, t) => {
-                    let k = pop!();
-                    let m = pop!();
-                    let got = match (&m, &k) {
-                        (Value::Map(m), Value::Str(k)) => m.get(k).cloned(),
-                        _ => fail!("internal: map_get"),
+                Op::LoadPayload(a) => unsafe {
+                    match &*base_ptr.add(a as usize) {
+                        Value::Variant(_, Some(p)) => {
+                            value::clone_into(sp, &**p);
+                            sp = sp.add(1);
+                        }
+                        v => fail!("internal: payload of {v}"),
+                    }
+                },
+                Op::MovePayload(a, b) => unsafe {
+                    match &*base_ptr.add(a as usize) {
+                        Value::Variant(_, Some(p)) => {
+                            let v = value::clone_fast(&**p);
+                            value::assign_fast(base_ptr.add(b as usize), v);
+                        }
+                        v => fail!("internal: payload of {v}"),
+                    }
+                },
+                Op::UnwrapOrJump(r, t) => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Variant(1, Some(_)) => {
+                            sp = tp;
+                            let Value::Variant(_, Some(p)) = tp.read() else { unreachable!() };
+                            let v = Rc::try_unwrap(p).unwrap_or_else(|p| value::clone_fast(&*p));
+                            value::assign_fast(base_ptr.add(r as usize), v);
+                        }
+                        Value::Variant(_, _) => {
+                            sp = tp;
+                            value::drop_owned(tp);
+                            goto!(t);
+                        }
+                        v => fail!("internal: unwrap of {v}"),
+                    }
+                },
+                Op::MapGetJump(r, t) => unsafe {
+                    let mp = sp.sub(2);
+                    let kp = sp.sub(1);
+                    let got = match (&*mp, &*kp) {
+                        (Value::Map(m), Value::Str(k)) => m.get(k).map(|v| value::clone_fast(v)),
+                        _ => fail_s!("internal: map_get"),
                     };
+                    value::drop_owned(kp);
+                    value::drop_owned(mp);
+                    sp = mp;
                     match got {
-                        Some(v) => *local!(r) = v,
+                        Some(v) => value::assign_fast(base_ptr.add(r as usize), v),
                         None => goto!(t),
                     }
-                }
-                Op::LenLocal(a) => {
-                    let l = match local!(a) {
+                },
+                Op::LenLocal(a) => unsafe {
+                    let l = match &*base_ptr.add(a as usize) {
                         Value::List(xs) => xs.len(),
                         Value::Map(m) => m.len(),
                         Value::Str(s) => s.chars().count(),
                         v => fail!("internal: len of {v}"),
                     };
-                    push!(Value::Int(l as i64));
-                }
+                    sp.write(Value::Int(l as i64));
+                    sp = sp.add(1);
+                },
                 Op::UpdLocal(b, a) => match b {
                     Builtin::Push => {
-                        let x = pop!();
-                        match local!(a) {
-                            Value::List(xs) => value::list_push(xs, x),
-                            v => fail!("internal: push on {v}"),
+                        alloc!(VALUE_BYTES);
+                        unsafe {
+                            sp = sp.sub(1);
+                            let x = sp.read();
+                            match &mut *base_ptr.add(a as usize) {
+                                Value::List(xs) => value::list_push(xs, x),
+                                v => {
+                                    drop(x);
+                                    fail!("internal: push on {v}");
+                                }
+                            }
                         }
                     }
-                    Builtin::Remove => {
-                        let Value::Int(i) = pop!() else { fail!("internal: remove index") };
-                        match local!(a) {
-                            Value::List(xs) => {
+                    Builtin::Remove => unsafe {
+                        let ip = sp.sub(1);
+                        match (&*ip, &mut *base_ptr.add(a as usize)) {
+                            (Value::Int(i), Value::List(xs)) => {
                                 let len = xs.len();
-                                match usize::try_from(i).ok().filter(|i| *i < len) {
-                                    Some(i) => {
-                                        Rc::make_mut(xs).remove(i);
+                                match usize::try_from(*i).ok().filter(|i| *i < len) {
+                                    Some(idx) => {
+                                        sp = ip;
+                                        value::rc_mut(xs).remove(idx);
                                     }
-                                    None => fail!("remove: index {i} out of bounds (length {len})"),
+                                    None => fail!("remove: index {} out of bounds (length {len})", *i),
                                 }
                             }
-                            v => fail!("internal: remove on {v}"),
+                            (Value::Int(_), v) => fail!("internal: remove on {v}"),
+                            _ => fail_s!("internal: remove index"),
                         }
-                    }
-                    Builtin::Set => {
-                        let x = pop!();
-                        let Value::Int(i) = pop!() else { fail!("internal: set index") };
-                        match local!(a) {
-                            Value::List(xs) => {
+                    },
+                    Builtin::Set => unsafe {
+                        let ip = sp.sub(2);
+                        let xp = sp.sub(1);
+                        match (&*ip, &mut *base_ptr.add(a as usize)) {
+                            (Value::Int(i), Value::List(xs)) => {
                                 let len = xs.len();
-                                match usize::try_from(i).ok().filter(|i| *i < len) {
-                                    Some(i) => Rc::make_mut(xs)[i] = x,
-                                    None => fail!("set: index {i} out of bounds (length {len})"),
+                                match usize::try_from(*i).ok().filter(|i| *i < len) {
+                                    Some(idx) => {
+                                        let x = xp.read();
+                                        sp = ip;
+                                        let slot = value::rc_mut(xs).get_unchecked_mut(idx);
+                                        value::assign_fast(slot, x);
+                                    }
+                                    None => fail!("set: index {} out of bounds (length {len})", *i),
                                 }
                             }
-                            v => fail!("internal: set on {v}"),
+                            (Value::Int(_), v) => fail!("internal: set on {v}"),
+                            _ => fail_s!("internal: set index"),
                         }
-                    }
-                    Builtin::MapSet => {
-                        let v = pop!();
-                        let Value::Str(k) = pop!() else { fail!("internal: map key") };
-                        match local!(a) {
+                    },
+                    Builtin::MapSet => unsafe {
+                        let kp = sp.sub(2);
+                        let vp = sp.sub(1);
+                        let bytes = match &*kp {
+                            Value::Str(k) => map_entry_bytes(k),
+                            _ => fail_s!("internal: map key"),
+                        };
+                        alloc!(bytes);
+                        let v = vp.read();
+                        let Value::Str(k) = kp.read() else { unreachable!() };
+                        sp = kp;
+                        match &mut *base_ptr.add(a as usize) {
                             Value::Map(m) => {
-                                Rc::make_mut(m).insert(k, v);
+                                value::rc_mut(m).insert(k, v);
                             }
-                            x => fail!("internal: map_set on {x}"),
+                            x => {
+                                drop((k, v));
+                                fail!("internal: map_set on {x}");
+                            }
                         }
-                    }
+                    },
                     _ => fail!("internal: UpdLocal({b:?})"),
                 },
-                Op::ConcatN(n) => {
-                    let at = stack.len() - n as usize;
-                    let mut total = 0;
-                    for v in &stack[at..] {
-                        if let Value::Str(x) = v {
-                            total += x.len();
+                Op::ForNext(b, exit) => unsafe {
+                    let slot = base_ptr.add(b as usize);
+                    match (&*slot, &*slot.add(1)) {
+                        (Value::List(xs), Value::Int(i)) => {
+                            let idx = *i as usize;
+                            if let Some(elem) = xs.get(idx) {
+                                let v = value::clone_fast(elem);
+                                value::assign_fast(slot.add(2), v);
+                                slot.add(1).write(Value::Int(idx as i64 + 1));
+                            } else {
+                                goto!(exit);
+                            }
                         }
+                        (_, Value::Int(_)) => fail_s!("internal: loop over non-list"),
+                        _ => fail_s!("internal: loop index"),
                     }
-                    if !self.alloc_allowed(total) {
-                        fail!("out of memory: string of {total} bytes exceeds the run's memory limit");
-                    }
-                    let mut out = String::with_capacity(total);
-                    for v in stack.drain(at..) {
-                        match v {
-                            Value::Str(x) => out.push_str(&x),
-                            v => fail!("internal: concat of {v}"),
-                        }
-                    }
-                    push!(Value::Str(Rc::from(out)));
-                }
-                Op::ForNext(b, exit) => {
-                    let at = base + b as usize;
-                    let i = match &stack[at + 1] {
-                        Value::Int(i) => *i as usize,
-                        _ => fail!("internal: loop index"),
-                    };
-                    let next = match &stack[at] {
-                        Value::List(xs) => xs.get(i).cloned(),
-                        _ => fail!("internal: loop over non-list"),
-                    };
-                    match next {
-                        Some(v) => {
-                            stack[at + 2] = v;
-                            stack[at + 1] = Value::Int(i as i64 + 1);
-                        }
-                        None => goto!(exit),
-                    }
-                }
-                Op::MakeVariant(tag, has) => {
-                    let p = if has { Some(Rc::new(pop!())) } else { None };
-                    push!(Value::Variant(tag, p));
-                }
-                Op::TagIs(tag) => match pop!() {
-                    Value::Variant(t, _) => push!(Value::Bool(t == tag)),
-                    Value::Bool(b) => push!(Value::Bool(b as u16 == tag)),
-                    v => fail!("internal: tag test on {v}"),
                 },
-                Op::Payload => match pop!() {
-                    Value::Variant(_, Some(p)) => push!(Rc::try_unwrap(p).unwrap_or_else(|p| (*p).clone())),
-                    v => fail!("internal: payload of {v}"),
+                Op::MakeVariant(tag, has) => unsafe {
+                    if has {
+                        let tp = sp.sub(1);
+                        let v = tp.read();
+                        tp.write(Value::Variant(tag, Some(Rc::new(v))));
+                    } else {
+                        sp.write(Value::Variant(tag, None));
+                        sp = sp.add(1);
+                    }
                 },
-                Op::Spawn(fi, argc) => {
-                    let c = self.spawn_from(fi, stack, argc as usize);
-                    self.fibers[fid as usize].children.push(c);
-                    if self.durable.is_some() {
-                        self.durable_spawn(fid, c);
+                Op::TagIs(tag) => unsafe {
+                    let tp = sp.sub(1);
+                    match &*tp {
+                        Value::Variant(t, _) => {
+                            let r = *t == tag;
+                            value::drop_owned(tp);
+                            tp.write(Value::Bool(r));
+                        }
+                        Value::Bool(b) => tp.write(Value::Bool(*b as u16 == tag)),
+                        v => fail!("internal: tag test on {v}"),
                     }
-                    if !self.fibers[fid as usize].meters.is_empty() {
-                        let ms = self.fibers[fid as usize].meters.clone();
-                        self.fibers[c as usize].meters = ms;
-                    }
-                    push!(Value::Task(c));
-                    // A started task is a step like a call: a task that only
-                    // starts tasks would otherwise never count.
-                    save!();
-                    if self.charge_steps(fid, 1)? {
-                        stop_here!();
-                    }
-                }
-                Op::BudgetSpawn(fi, argc) => {
-                    let c = self.spawn_from(fi, stack, argc as usize);
-                    self.fibers[fid as usize].children.push(c);
-                    if self.durable.is_some() {
-                        self.durable_spawn(fid, c);
-                    }
-                    let limits = prog.functions[fi as usize].budget.clone().unwrap_or_default();
-                    let deadline = limits.timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms.max(0) as u64)));
-                    let mut ms = self.fibers[fid as usize].meters.clone();
-                    ms.push(Rc::new(Meter::new(MeterKind::Scope(c), limits, deadline)));
-                    self.fibers[c as usize].meters = ms;
-                    push!(Value::Task(c));
-                    save!();
-                    if self.charge_steps(fid, 1)? {
-                        stop_here!();
-                    }
-                }
-                Op::BudgetAwait => {
-                    if self.fibers[fid as usize].meters.iter().any(|m| m.failed.get().is_some()) {
-                        stop_here!();
-                    }
-                    let c = self.task_of(stack.last().unwrap())?;
-                    // The scope's own meter; checkpoint meters of the scope's fiber may sit above it.
-                    let Some(m) = self.fibers[c as usize].meters.iter().rev().find(|m| m.kind == MeterKind::Scope(c)).cloned() else {
-                        fail!("internal: budget scope without a meter");
-                    };
-                    let st = self.fibers[c as usize].state;
-                    let now = Instant::now();
-                    if m.failed.get().is_none() && st != State::Done && m.deadline.is_some_and(|d| now >= d) {
-                        m.failed.set(Some(0));
-                    }
-                    let f = &mut self.fibers[fid as usize];
-                    if let Some(tag) = m.failed.get() {
-                        f.deadline = None;
-                        f.gen += 1;
-                        self.cancel_tree(c)?;
-                        stack.pop();
-                        push!(Value::Variant(1, Some(Rc::new(Value::Variant(tag, None)))));
-                    } else if st == State::Done {
-                        f.deadline = None;
-                        f.gen += 1;
-                        stack.pop();
-                        let v = self.fibers[c as usize].result.clone().unwrap_or(Value::Unit);
-                        push!(Value::Variant(0, Some(Rc::new(v))));
-                    } else if st == State::Cancelled {
-                        fail!("budget scope was cancelled");
+                },
+                Op::Payload => unsafe {
+                    let tp = sp.sub(1);
+                    if matches!(&*tp, Value::Variant(_, Some(_))) {
+                        let Value::Variant(_, Some(p)) = tp.read() else { unreachable!() };
+                        tp.write(Rc::try_unwrap(p).unwrap_or_else(|p| value::clone_fast(&*p)));
                     } else {
-                        if let (Some(d), None) = (m.deadline, f.deadline) {
-                            f.deadline = Some(d);
-                            self.timers.push(Reverse((d, fid, f.gen)));
-                        }
-                        self.add_awaiter(c, fid);
-                        suspend_here!();
+                        fail!("internal: payload of {}", &*tp);
                     }
-                }
-                Op::RetryTick => {
-                    self.stats.retries += 1;
-                    if self.charge(fid, Usage { retries: 1, ..Usage::default() })? {
-                        stop_here!();
-                    }
-                }
-                Op::Await => {
-                    let c = self.task_of(stack.last().unwrap())?;
-                    match self.fibers[c as usize].state {
-                        State::Done => {
-                            stack.pop();
-                            push!(self.fibers[c as usize].result.clone().unwrap_or(Value::Unit));
-                        }
-                        State::Cancelled => fail!("awaited a cancelled task"),
-                        _ => {
-                            self.add_awaiter(c, fid);
-                            suspend_here!();
-                        }
-                    }
-                }
-                Op::AwaitAll(n) => {
-                    let at = stack.len() - n as usize;
-                    let mut blocked = None;
-                    for h in &stack[at..] {
-                        let c = self.task_of(h)?;
-                        match self.fibers[c as usize].state {
-                            State::Done => {}
-                            State::Cancelled => fail!("awaited a cancelled task"),
-                            _ => {
-                                blocked = Some(c);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(c) = blocked {
-                        self.add_awaiter(c, fid);
-                        suspend_here!();
-                    }
-                    let hs = stack.split_off(at);
-                    let vs = hs.iter().map(|h| self.fibers[self.task_of(h).unwrap() as usize].result.clone().unwrap_or(Value::Unit)).collect();
-                    push!(Value::Tuple(vs));
-                }
-                Op::Race(n) => {
-                    let at = stack.len() - n as usize;
-                    let hs: Vec<u32> = stack[at..].iter().map(|h| self.task_of(h)).collect::<Result<_, _>>()?;
-                    match hs.iter().find(|c| self.fibers[**c as usize].state == State::Done) {
-                        Some(&w) => {
-                            let v = self.fibers[w as usize].result.clone().unwrap_or(Value::Unit);
-                            for &c in &hs {
-                                if c != w {
-                                    self.cancel_tree(c)?;
-                                }
-                            }
-                            stack.truncate(at);
-                            push!(v);
-                        }
-                        None => {
-                            if hs.iter().all(|c| self.fibers[*c as usize].state == State::Cancelled) {
-                                fail!("every racing task was cancelled");
-                            }
-                            for &c in &hs {
-                                self.add_awaiter(c, fid);
-                            }
-                            suspend_here!();
-                        }
-                    }
-                }
-                Op::AwaitTimeout => {
-                    let ms = match stack.last() {
-                        Some(Value::Dur(ms)) => *ms,
-                        _ => fail!("internal: timeout without duration"),
-                    };
-                    let c = self.task_of(&stack[stack.len() - 2])?;
-                    let st = self.fibers[c as usize].state;
-                    let now = Instant::now();
-                    let f = &mut self.fibers[fid as usize];
-                    if st == State::Done {
-                        f.deadline = None;
-                        f.gen += 1;
-                        stack.truncate(stack.len() - 2);
-                        let v = self.fibers[c as usize].result.clone().unwrap_or(Value::Unit);
-                        push!(Value::Variant(1, Some(Rc::new(v))));
-                    } else if st == State::Cancelled || f.deadline.is_some_and(|d| now >= d) {
-                        f.deadline = None;
-                        f.gen += 1;
-                        self.cancel_tree(c)?;
-                        stack.truncate(stack.len() - 2);
-                        push!(Value::Variant(0, None));
-                    } else {
-                        if f.deadline.is_none() {
-                            if let Some(d) = now.checked_add(Duration::from_millis(ms.max(0) as u64)) {
-                                f.deadline = Some(d);
-                                self.timers.push(Reverse((d, fid, f.gen)));
-                            }
-                        }
-                        self.add_awaiter(c, fid);
-                        suspend_here!();
-                    }
-                }
-                Op::Trap => {
-                    let m = pop!();
-                    fail!("{m}");
-                }
-                Op::CkptEnter(g) => {
-                    if self.metered && self.durable.is_some() {
-                        flush_steps!();
-                    }
-                    let name = pop!();
-                    match self.ckpt_enter(fid, &name, g) {
-                        Ok((v, hit, used)) => {
-                            push!(v);
-                            push!(Value::Bool(hit));
-                            // A replayed checkpoint costs what it cost when it ran.
-                            if !used.is_zero() {
-                                self.stats.steps = self.stats.steps.saturating_add(used.steps);
-                                self.calls_replayed = self.calls_replayed.saturating_add(used.tool_calls);
-                                if self.charge(fid, used)? {
-                                    stop_here!();
-                                }
-                            }
-                        }
-                        Err(m) => fail!("{m}"),
-                    }
-                }
-                Op::CkptLeave(g) => {
-                    if self.metered && self.durable.is_some() {
-                        flush_steps!();
-                    }
-                    let v = pop!();
-                    let key = pop!();
-                    if let Err(m) = self.ckpt_leave(fid, &key, &v, g) {
-                        fail!("{m}");
-                    }
-                    push!(v);
-                }
-                // Hot builtins run inline; the rest go through `builtin`.
-                Op::Builtin(Builtin::Len, _) => {
-                    let l = match stack.last().unwrap() {
+                },
+                // Hot builtins run inline; the rest go through `exec_other` -> `builtin`.
+                Op::Builtin(Builtin::Len, _) => unsafe {
+                    let tp = sp.sub(1);
+                    let l = match &*tp {
                         Value::List(xs) => xs.len(),
                         Value::Map(m) => m.len(),
                         Value::Str(s) => s.chars().count(),
                         v => fail!("internal: len of {v}"),
                     };
-                    *stack.last_mut().unwrap() = Value::Int(l as i64);
-                }
+                    value::drop_owned(tp);
+                    tp.write(Value::Int(l as i64));
+                },
                 Op::Builtin(Builtin::Push, _) => {
-                    let x = pop!();
-                    match stack.last_mut() {
-                        Some(Value::List(xs)) => value::list_push(xs, x),
-                        _ => fail!("internal: push on non-list"),
-                    }
-                }
-                Op::Builtin(Builtin::MapGet, _) => {
-                    let k = pop!();
-                    let r = match (stack.last().unwrap(), &k) {
-                        (Value::Map(m), Value::Str(k)) => m.get(k).cloned(),
-                        _ => fail!("internal: map_get"),
-                    };
-                    *stack.last_mut().unwrap() = match r {
-                        Some(v) => Value::Variant(1, Some(Rc::new(v))),
-                        None => Value::Variant(0, None),
-                    };
-                }
-                Op::Builtin(Builtin::MapHas, _) => {
-                    let k = pop!();
-                    let r = match (stack.last().unwrap(), &k) {
-                        (Value::Map(m), Value::Str(k)) => m.contains_key(k),
-                        _ => fail!("internal: map_has"),
-                    };
-                    *stack.last_mut().unwrap() = Value::Bool(r);
-                }
-                Op::Builtin(Builtin::MapSet, _) => {
-                    let v = pop!();
-                    let Value::Str(k) = pop!() else { fail!("internal: map key") };
-                    match stack.last_mut() {
-                        Some(Value::Map(m)) => {
-                            Rc::make_mut(m).insert(k, v);
+                    alloc!(VALUE_BYTES);
+                    unsafe {
+                        sp = sp.sub(1);
+                        let x = sp.read();
+                        match &mut *sp.sub(1) {
+                            Value::List(xs) => value::list_push(xs, x),
+                            _ => {
+                                drop(x);
+                                fail_s!("internal: push on non-list");
+                            }
                         }
-                        _ => fail!("internal: map_set on non-map"),
                     }
                 }
-                Op::Builtin(b, argc) => {
-                    if let Some(step) = self.builtin(fid, b, argc, stack)? {
-                        match step {
-                            BuiltinStep::Block => suspend_here!(),
-                            BuiltinStep::Fail(m) => fail!("{m}"),
+                Op::Builtin(Builtin::MapGet, _) => unsafe {
+                    let mp = sp.sub(2);
+                    let kp = sp.sub(1);
+                    let r = match (&*mp, &*kp) {
+                        (Value::Map(m), Value::Str(k)) => match m.get(k) {
+                            Some(v) => Value::Variant(1, Some(Rc::new(value::clone_fast(v)))),
+                            None => Value::Variant(0, None),
+                        },
+                        _ => fail_s!("internal: map_get"),
+                    };
+                    value::drop_owned(kp);
+                    value::drop_owned(mp);
+                    mp.write(r);
+                    sp = kp;
+                },
+                Op::Builtin(Builtin::MapHas, _) => unsafe {
+                    let mp = sp.sub(2);
+                    let kp = sp.sub(1);
+                    let r = match (&*mp, &*kp) {
+                        (Value::Map(m), Value::Str(k)) => m.contains_key(k),
+                        _ => fail_s!("internal: map_has"),
+                    };
+                    value::drop_owned(kp);
+                    value::drop_owned(mp);
+                    mp.write(Value::Bool(r));
+                    sp = kp;
+                },
+                Op::Builtin(Builtin::MapSet, _) => unsafe {
+                    let mp = sp.sub(3);
+                    let kp = sp.sub(2);
+                    let vp = sp.sub(1);
+                    let bytes = match &*kp {
+                        Value::Str(k) => map_entry_bytes(k),
+                        _ => fail_s!("internal: map key"),
+                    };
+                    alloc!(bytes);
+                    let v = vp.read();
+                    let Value::Str(k) = kp.read() else { unreachable!() };
+                    sp = kp;
+                    match &mut *mp {
+                        Value::Map(m) => {
+                            value::rc_mut(m).insert(k, v);
+                        }
+                        _ => {
+                            drop((k, v));
+                            fail_s!("internal: map_set on non-map");
+                        }
+                    }
+                },
+                other => {
+                    sync_sp!();
+                    match self.exec_other(fid, other, stack, frames, &mut pc, &mut slice, alloc_metered) {
+                        Ok(None) => reload_sp!(),
+                        Ok(Some(step)) => {
+                            *slice_io = slice;
+                            return Ok(step);
+                        }
+                        Err(e) => {
+                            *slice_io = slice;
+                            return Err(e);
                         }
                     }
                 }
@@ -2307,7 +2947,6 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     native::ZAL_NEXT
                 };
                 save!();
-                *slice_io = slice;
                 return Ok(Step::Op(code));
             }
         }
@@ -2322,9 +2961,16 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
     }
 
     #[cfg_attr(feature = "profiling", inline(never))]
-    fn builtin(&mut self, fid: u32, b: Builtin, argc: u16, stack: &mut Vec<Value>) -> Result<Option<BuiltinStep>, RunError> {
+    fn builtin(&mut self, fid: u32, b: Builtin, argc: u16, stack: &mut Vec<Value>, metered: bool) -> Result<Option<BuiltinStep>, RunError> {
         macro_rules! fail {
             ($($t:tt)*) => { return Ok(Some(BuiltinStep::Fail(format!($($t)*)))) };
+        }
+        macro_rules! alloc {
+            ($b:expr) => {{
+                if metered && self.charge_alloc(fid, $b)? {
+                    return Ok(Some(BuiltinStep::Stop));
+                }
+            }};
         }
         let n = stack.len();
         match b {
@@ -2339,6 +2985,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 stack.push(Value::Int(l as i64));
             }
             Builtin::Push => {
+                alloc!(VALUE_BYTES);
                 let x = stack.pop().unwrap();
                 if let Some(Value::List(xs)) = stack.last_mut() {
                     crate::value::list_push(xs, x);
@@ -2365,7 +3012,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if let Some(Value::List(xs)) = stack.last_mut() {
                     let len = xs.len();
                     match usize::try_from(i).ok().filter(|i| *i < len) {
-                        Some(i) => Rc::make_mut(xs)[i] = x,
+                        Some(i) => value::rc_mut(xs)[i] = x,
                         None => fail!("set: index {i} out of bounds (length {len})"),
                     }
                 }
@@ -2377,7 +3024,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     let len = xs.len();
                     match usize::try_from(i).ok().filter(|i| *i < len) {
                         Some(i) => {
-                            Rc::make_mut(xs).remove(i);
+                            value::rc_mut(xs).remove(i);
                         }
                         None => fail!("remove: index {i} out of bounds (length {len})"),
                     }
@@ -2388,6 +3035,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if !self.alloc_allowed((k.max(0) as u64).saturating_mul(std::mem::size_of::<Value>() as u64).min(usize::MAX as u64) as usize) {
                     fail!("out of memory: range({k}) exceeds the run's memory limit");
                 }
+                alloc!((k.max(0) as u64).saturating_mul(VALUE_BYTES as u64).min(usize::MAX as u64) as usize);
                 let Some(v) = value::int_range(k) else { fail!("out of memory: range({k})") };
                 stack.push(Value::List(Rc::new(v)));
             }
@@ -2399,6 +3047,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if !self.alloc_allowed(n * (std::mem::size_of::<(Rc<str>, Value)>() + 1)) {
                     fail!("out of memory: map_with_capacity({n}) exceeds the run's memory limit");
                 }
+                alloc!(n * (std::mem::size_of::<(Rc<str>, Value)>() + 1));
                 let m = value::ZMap::with_capacity_and_hasher(n, Default::default());
                 stack.push(Value::Map(Rc::new(m)));
             }
@@ -2417,8 +3066,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             Builtin::MapSet => {
                 let v = stack.pop().unwrap();
                 let Value::Str(k) = stack.pop().unwrap() else { fail!("internal: map key") };
+                alloc!(map_entry_bytes(&k));
                 if let Some(Value::Map(m)) = stack.last_mut() {
-                    Rc::make_mut(m).insert(k, v);
+                    value::rc_mut(m).insert(k, v);
                 }
             }
             Builtin::MapHas => {
@@ -2432,6 +3082,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             Builtin::MapKeys => {
                 let Value::Map(m) = stack.pop().unwrap() else { fail!("internal: map_keys") };
+                alloc!(m.len().saturating_mul(VALUE_BYTES));
                 let mut keys: Vec<Value> = m.keys().map(|k| Value::Str(k.clone())).collect();
                 keys.sort_by(|a, b| match (a, b) {
                     (Value::Str(x), Value::Str(y)) => x.cmp(y),
@@ -2441,8 +3092,21 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
             }
             Builtin::ToStr => {
                 let v = stack.pop().unwrap();
-                let Some(s) = self.render(&v) else { fail!("out of memory: str() result exceeds the run's memory limit or {RENDER_MAX_DEPTH} levels of nesting") };
-                stack.push(Value::Str(Rc::from(s)));
+                if self.alloc_ok.is_none() {
+                    let s = match v {
+                        Value::Int(n) => value::int_to_rc_str(n),
+                        Value::Str(s) => s,
+                        Value::Bool(b) => Rc::from(if b { "true" } else { "false" }),
+                        other => Rc::from(other.to_string()),
+                    };
+                    alloc!(s.len());
+                    stack.push(Value::Str(s));
+                } else {
+                    let Some(s) = self.render(&v) else { fail!("out of memory: str() result exceeds the run's memory limit or {RENDER_MAX_DEPTH} levels of nesting") };
+                    // Rendered text is sized only after the fact; charged before it is kept.
+                    alloc!(s.len());
+                    stack.push(Value::Str(Rc::from(s)));
+                }
             }
             Builtin::Print => {
                 let v = stack.pop().unwrap();
@@ -2516,6 +3180,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 if !self.alloc_allowed(x.len().saturating_mul(6).saturating_add(2)) {
                     fail!("out of memory: json_str of {} bytes exceeds the run's memory limit", x.len());
                 }
+                alloc!(x.len().saturating_mul(6).saturating_add(2));
                 stack.push(Value::Str(Rc::from(serde_json::to_string(&*x).unwrap_or_default())));
             }
             Builtin::JsonGetStr => {
@@ -2524,6 +3189,9 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 let got = serde_json::from_str::<serde_json::Value>(&doc)
                     .ok()
                     .and_then(|j| j.get(&*field).and_then(|v| v.as_str()).map(|s| s.to_string()));
+                if let Some(v) = &got {
+                    alloc!(v.len());
+                }
                 stack.push(match got {
                     Some(v) => Value::Variant(1, Some(Rc::new(Value::Str(Rc::from(v))))),
                     None => Value::Variant(0, None),
@@ -2567,5 +3235,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
 
 enum BuiltinStep {
     Block,
+    /// The fiber's budget scope failed (memory limit): park it.
+    Stop,
     Fail(String),
 }

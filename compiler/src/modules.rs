@@ -296,6 +296,41 @@ struct Scope<'l> {
     /// Local bindings in scope (a local shadows a function of the same name
     /// when it is used as a value).
     locals: Vec<HashSet<String>>,
+    /// Per unit: names it re-exports (`pub import .. { a }`) -> mangled target.
+    reexports: Vec<HashMap<String, String>>,
+}
+
+/// Re-exports of every unit, followed through chains (`a` re-exports what `b`
+/// re-exports). A name resolves when its source declares it `pub` or
+/// re-exports it in turn; anything else stays unresolved and is reported
+/// where it is used ("has no", "is private").
+fn reexports(l: &Loaded, decls: &[HashMap<String, (DeclKind, bool, u32)>]) -> Vec<HashMap<String, String>> {
+    let mut out: Vec<HashMap<String, String>> = vec![HashMap::new(); l.units.len()];
+    loop {
+        let mut changed = false;
+        for (ui, u) in l.units.iter().enumerate() {
+            for (i, us) in u.ast.uses.iter().enumerate().filter(|(_, us)| us.public) {
+                let t = u.uses[i];
+                for (n, _, _) in &us.names {
+                    if out[ui].contains_key(n) {
+                        continue;
+                    }
+                    let target = match decls[t].get(n) {
+                        Some((_, true, _)) => Some(l.mangle(t, n)),
+                        Some(_) => None,
+                        None => out[t].get(n).cloned(),
+                    };
+                    if let Some(m) = target {
+                        out[ui].insert(n.clone(), m);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
 }
 
 impl Loaded {
@@ -308,6 +343,7 @@ impl Loaded {
 /// conflicting selective imports.
 pub fn resolve(l: &Loaded) -> Result<Resolved, Vec<Diag>> {
     let all_decls: Vec<_> = l.units.iter().map(|u| decls(&u.ast)).collect();
+    let all_reexports = reexports(l, &all_decls);
     let mut modules = Vec::new();
     let mut display = Vec::new();
     let mut errors = Vec::new();
@@ -328,7 +364,7 @@ pub fn resolve(l: &Loaded) -> Result<Resolved, Vec<Diag>> {
         return Err(errors);
     }
     for (ui, u) in l.units.iter().enumerate() {
-        let mut sc = Scope { loaded: l, unit: ui, decls: all_decls.clone(), names: HashMap::new(), aliases: HashMap::new(), file: u.ast.file.clone(), errors: vec![], tparams: HashSet::new(), locals: vec![] };
+        let mut sc = Scope { loaded: l, unit: ui, decls: all_decls.clone(), names: HashMap::new(), aliases: HashMap::new(), file: u.ast.file.clone(), errors: vec![], tparams: HashSet::new(), locals: vec![], reexports: all_reexports.clone() };
         sc.build();
         let mut m = u.ast.clone();
         sc.module(&mut m);
@@ -374,9 +410,9 @@ impl Scope<'_> {
             let t = u.uses[i];
             self.aliases.insert(us.alias_name(), t);
             for (n, line, col) in &us.names {
-                if self.member(t, &us.alias_name(), n, *line, *col).is_none() {
+                let Some(mangled) = self.member(t, &us.alias_name(), n, *line, *col) else {
                     continue;
-                }
+                };
                 if let Some((_, _, l)) = self.decls[self.unit].get(n) {
                     let msg = format!("`{n}` is imported from \"{}\" and also declared in this module (line {l})", us.path);
                     self.errors.push(Diag { file: self.file.clone(), line: *line, col: *col, msg });
@@ -390,7 +426,7 @@ impl Scope<'_> {
                     }
                 }
                 imported.insert(n.clone(), (t, us.path.clone()));
-                self.names.insert(n.clone(), self.loaded.mangle(t, n));
+                self.names.insert(n.clone(), mangled);
             }
         }
     }
@@ -399,6 +435,7 @@ impl Scope<'_> {
     fn member(&mut self, t: usize, alias: &str, member: &str, line: u32, col: u32) -> Option<String> {
         let path = self.loaded.units[self.unit].ast.uses.iter().find(|u| u.alias_name() == alias).map(|u| u.path.clone()).unwrap_or_default();
         match self.decls[t].get(member) {
+            None if self.reexports[t].contains_key(member) => Some(self.reexports[t][member].clone()),
             None => {
                 let msg = format!("module `{alias}` (\"{path}\") has no `{member}`");
                 self.errors.push(Diag { file: self.file.clone(), line, col, msg });
@@ -423,6 +460,9 @@ impl Scope<'_> {
         for (a, &t) in &self.aliases {
             for n in self.decls[t].keys() {
                 out.insert(self.loaded.mangle(t, n), format!("{a}.{n}"));
+            }
+            for (n, m) in &self.reexports[t] {
+                out.entry(m.clone()).or_insert_with(|| format!("{a}.{n}"));
             }
         }
         for (n, m) in &self.names {

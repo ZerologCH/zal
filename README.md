@@ -33,34 +33,36 @@ workflow build_and_verify(repo: Str) -> Result<Str, Str>
 
 ## Status
 
-Version 0.4.2, stage 0, working and tested:
+Version 0.5.0, stage 0, working and tested:
 
 - compiler (types, effects, capabilities), IR v1/v2/v3 with verifier, VM;
-- **generics** (0.4): `fn map<T, U>(..)`, `struct Pair<A, B>`, `enum
-  Either<L, R>` with inference, explicit type arguments and use across
-  modules; monomorphized, so generic code runs as fast as hand-written code
-  (SPEC §13);
+- **generics and bounds** (0.4, 0.5): `fn map<T, U>(..)`, `fn max<T: Ord>(..)`,
+  `fn label<T: Ord + Show>(..)`, `struct Pair<A, B>`, `enum Either<L, R>` with
+  inference, explicit type arguments and use across modules; monomorphized, so
+  generic code runs as fast as hand-written code; `Secret<T>` and function
+  values meet no bound (SPEC §13);
 - **closures** (0.4): `|x| x + 1`, functions as values, effect-checked
   function types `fn(A) -> R` / `task(A) -> R requires(..)`; secrets stay
   sealed through generics and closures (SPEC §13);
-- **nested budgets** (0.4): `budget(max_tokens: .., max_cost_micros: ..,
-  max_steps: .., timeout: ..) { .. }` → `Result<T, BudgetError>`, only
-  narrowing, token/cost accounting from the host, preserved across
-  checkpoint + resume (SPEC §8.1);
+- **nested and memory budgets** (0.4, 0.5): `budget(max_tokens: ..,
+  max_cost_micros: .., max_steps: .., max_parallel: .., max_alloc_bytes: ..,
+  timeout: ..) { .. }` → `Result<T, BudgetError>`, only narrowing, host-reported
+  token/cost accounting, preserved across checkpoint + resume (SPEC §8.1);
 - **durable workflows** (0.2): `checkpoint "step" { ... }` journals completed
   steps and replays them on resume (`zal run --run-id <id> --journal <dir>`),
   with a static replay-safety check and host protocol v2 (SPEC §11);
 - **secrets** (0.2): `Secret<T>` from `extern secret` through the broker,
   statically leak-checked and redacted at run time (SPEC §12);
-- **modules** (0.3): `import "lib/http.zal" as http { get }` with one
-  namespace per module, `pub` visibility, cycle detection and `$ZAL_PATH`
-  search; same names in different modules do not collide (SPEC §1);
-- **language server** (0.3): `zal lsp` with diagnostics (codes, ranges, fix
-  hints), hover, go-to-definition across modules, completion, formatting and
-  quick fixes (SPEC §14);
+- **modules and re-exports** (0.3, 0.5): `import "lib/http.zal" as http { get }`
+  and `pub import "core/math.zal" { double, Point }` with one namespace per
+  module, `pub` visibility, cycle detection and `$ZAL_PATH` search; same names
+  in different modules do not collide (SPEC §1);
+- **language server** (0.3, 0.5): `zal lsp` with diagnostics (codes, ranges,
+  fix hints), hover, go-to-definition across modules, completion, formatting,
+  quick fixes, and cross-module rename (`textDocument/rename`, SPEC §14);
 - primary backends: the **VM** and **Cranelift** machine code (`--backend
   cranelift`, JIT or AOT via `zal build … --backend cranelift -o app` against
-  `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2–0.4
+  `libzal_aot.a`, `cargo build --release -p zal-aot`). Both run every 0.2–0.5
   feature identically (differential crash/resume tests, VM-vs-Cranelift
   parity suites, identical step counts for budgets);
 - ZAL's **own x86-64 code generator** (`--backend x64`: own encoder, W^X JIT
@@ -77,16 +79,19 @@ Version 0.4.2, stage 0, working and tested:
   8-task study is in REPORT-v1-2026-11-08.md);
 - VM vs native differential suite (tests/differential) and IR fuzzing.
 
-Memory safety, honestly: `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp` and
-`zal-prof` contain no `unsafe` (`#![forbid(unsafe_code)]`). The VM, the
-Cranelift glue and the runtimes deny `unsafe` at the crate root and allow it
-only on listed items: unchecked operand stack after IR verification, the
-native-code ABI, the allocators; the frozen x64 JIT is unchanged. The
-inventory per crate and item is in [SECURITY.md](SECURITY.md#unsafe-code).
+Memory safety, honestly: `zal-ir`, `zal-compiler`, `zal-lsp` and
+`zal-prof` contain no `unsafe` (`#![forbid(unsafe_code)]`). `zal-cli` denies
+`unsafe` at the crate root and allows it only when installing JIT tables via
+`unsafe fn Vm::set_native`. The VM, the Cranelift glue and the runtimes deny
+`unsafe` at the crate root and allow it only on listed items: unchecked operand
+stack after IR verification, the native-code ABI, the allocators; the frozen
+x64 JIT is unchanged. The inventory per crate and item is in
+[SECURITY.md](SECURITY.md#unsafe-code). `tools/miri.sh` runs the VM tests under
+Miri with strict provenance.
 
-Performance, honestly: ZAL native is
-about 2.3× faster than a lean generic Rust engine on fixed workflows and
-1.3–1.5× slower than hand-written Rust; it is not 10× faster than Rust.
+Performance, honestly: the 0.4.1/0.5 Cranelift JIT checks every value tag at
+run time for memory safety, which trades peak integer-loop speed for soundness;
+measure on your own workload before assuming speedups.
 
 ## Build and try
 

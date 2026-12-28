@@ -1,0 +1,4 @@
+module core
+fn hidden() -> Int {
+    0
+}

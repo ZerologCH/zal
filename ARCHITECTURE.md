@@ -150,7 +150,9 @@ Cranelift.
 
 ## Unsafe code
 
-`unsafe` is confined to machine-code, allocator and FFI boundaries; every other
-crate forbids it. The inventory per crate and item, with the reason for each,
-is in [SECURITY.md](SECURITY.md#unsafe-code). The 0.2, 0.3 and 0.4 features
-added none.
+`unsafe` is confined to machine-code, allocator and FFI boundaries; `zal-cli`
+denies it at the crate root and allows it only when installing JIT tables via
+`unsafe fn Vm::set_native`, and every other language/tooling crate forbids it.
+The inventory per crate and item, with the reason for each, is in
+[SECURITY.md](SECURITY.md#unsafe-code). The 0.2–0.5 language features added no
+`unsafe` to the compiler or IR.

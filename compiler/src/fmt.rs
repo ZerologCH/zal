@@ -399,7 +399,7 @@ impl Printer {
             // Both import forms, in source order.
             let mut imps: Vec<(u32, String)> = m.imports.iter().map(|(name, line)| (*line, format!("import {name}"))).collect();
             for u in &m.uses {
-                let mut s = format!("import {}", quote(&u.path));
+                let mut s = format!("{}import {}", if u.public { "pub " } else { "" }, quote(&u.path));
                 if let Some(a) = &u.alias {
                     s.push_str(&format!(" as {a}"));
                 }
@@ -528,7 +528,7 @@ impl Printer {
                     FuncKind::Task => "task",
                     _ => "workflow",
                 };
-                self.signature(&format!("{}{kw} {}{}", vis(f.public), f.name, tparams_text(&f.tparams)), &f.params, &tail, f.line);
+                self.signature(&format!("{}{kw} {}{}", vis(f.public), f.name, bounded_tparams_text(&f.tparams, &f.bounds)), &f.params, &tail, f.line);
             }
         }
         if !has_clauses {

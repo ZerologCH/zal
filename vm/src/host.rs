@@ -85,7 +85,7 @@ pub trait Broker {
 
 /// Grants from a policy document: `{"grant": ["tool.build", "tool.*"]}`.
 /// Optional `"caps": {"timeout_ms": .., "max_parallel": .., "max_tool_calls": ..,
-/// "max_steps": .., "max_retries": .., "max_tokens": .., "max_cost_micros": ..}`
+/// "max_steps": .., "max_retries": .., "max_tokens": .., "max_cost_micros": .., "max_alloc_bytes": ..}`
 /// bounds every run regardless of the program's declared budget.
 pub struct PolicyBroker {
     grants: Vec<String>,
@@ -113,7 +113,8 @@ impl PolicyBroker {
                     "max_retries" => caps.max_retries = Some(n),
                     "max_tokens" => caps.max_tokens = Some(n),
                     "max_cost_micros" => caps.max_cost_micros = Some(n),
-                    _ => return Err(format!("unknown policy cap `{k}` (timeout_ms, max_parallel, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros)")),
+                    "max_alloc_bytes" => caps.max_alloc_bytes = Some(n),
+                    _ => return Err(format!("unknown policy cap `{k}` (timeout_ms, max_parallel, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros, max_alloc_bytes)")),
                 }
             }
         }

@@ -172,7 +172,7 @@ fn f(n: Int) -> Str {
     for table in [None, Some(fake::table(&p)), Some(fake::table_generic(&p))] {
         let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
         if let Some(t) = table {
-            vm.set_native(t);
+            unsafe { vm.set_native(t) };
         }
         outs.push(vm.run("f", vec![Value::Int(50)]).map(|v| v.to_string()).map_err(|e| e.to_string()));
     }
@@ -223,7 +223,7 @@ fn f(n: Int) -> Str {
     for table in [None, Some(fake::table(&p)), Some(fake::table_generic(&p))] {
         let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
         if let Some(t) = table {
-            vm.set_native(t);
+            unsafe { vm.set_native(t) };
         }
         let r = vm.run("f", vec![Value::Int(20)]).map(|v| v.to_string()).map_err(|e| e.to_string());
         outs.push((r, vm.output.clone()));
@@ -238,7 +238,7 @@ fn f(n: Int) -> Str {
     for table in [None, Some(fake::table(&p))] {
         let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
         if let Some(t) = table {
-            vm.set_native(t);
+            unsafe { vm.set_native(t) };
         }
         errs.push(vm.run("f", vec![]).unwrap_err().to_string());
     }

@@ -25,7 +25,7 @@ fn run_ns(p: &zal_ir::Program, entry: &str, n: i64, table: Option<Vec<Option<Nat
     best_ns(7, || {
         let mut vm = Vm::new(p, MockHost::default(), PolicyBroker::new(vec![]));
         if let Some(t) = &table {
-            vm.set_native(t.clone());
+            unsafe { vm.set_native(t.clone()) };
         }
         black_box(vm.run(entry, vec![Value::Int(n)]).unwrap());
     })
@@ -215,7 +215,7 @@ fn bench_native_call_return() {
     let n = 5_000_000;
     let table: Vec<Option<NativeFn>> = vec![Some(one_body as NativeFn), Some(calls_body as NativeFn)];
     let mut vm = Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
-    vm.set_native(table.clone());
+    unsafe { vm.set_native(table.clone()) };
     assert_eq!(vm.run("calls", vec![Value::Int(1000)]).unwrap(), Value::Int(1000));
     let t = run_ns(&p, "calls", n, Some(table));
     let ti = run_ns(&p, "calls", n, None);

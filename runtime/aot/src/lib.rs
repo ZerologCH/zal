@@ -58,7 +58,12 @@ fn read(p: &str) -> Result<String, String> {
 }
 
 /// Run like `zal run`: print lines during the run, then the pretty JSON result.
-pub fn run(prog: &Program, table: Vec<Option<NativeFn>>, o: &RunArgs) -> Result<(), String> {
+///
+/// # Safety
+/// Every `Some(f)` in `table` must have been compiled for `prog`'s
+/// corresponding function and remain executable for the duration of this call.
+#[allow(unsafe_code)]
+pub unsafe fn run(prog: &Program, table: Vec<Option<NativeFn>>, o: &RunArgs) -> Result<(), String> {
     let entry = o.entry.as_deref().ok_or("--entry <name> is required")?;
     let (_, f) = prog.function(entry).ok_or(format!("no function `{entry}`"))?;
     let text = match &o.args_file {
@@ -83,7 +88,8 @@ pub fn run(prog: &Program, table: Vec<Option<NativeFn>>, o: &RunArgs) -> Result<
     let ret = f.ret.clone();
     let mut vm = Vm::new(prog, host, broker);
     vm.echo_print = true;
-    vm.set_native(table);
+    // SAFETY: upheld by `run`'s caller.
+    unsafe { vm.set_native(table) };
     let v = vm.run(entry, args).map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string_pretty(&to_json(&v, &ret, prog)).unwrap());
     Ok(())
@@ -105,7 +111,8 @@ fn real_main(argv: Vec<String>) -> c_int {
                 return Err(format!("embedded function table has {} entries, program has {} functions", table.len(), p.functions.len()));
             }
             let o = parse_args(&argv)?;
-            run(&p, table, &o)
+            // SAFETY: `table` was linked together with `ir` by the backend object.
+            unsafe { run(&p, table, &o) }
         });
     match r {
         Ok(()) => 0,

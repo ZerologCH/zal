@@ -9,9 +9,10 @@ use zal_compiler::modules::{normalize, Loaded};
 use zal_compiler::{hints, Diag, LocalInfo};
 
 use crate::fixes;
-use crate::index::Ctx;
+use crate::index::{Ctx, Sym};
+use zal_compiler::ast::Item;
 use crate::rpc::write_message;
-use crate::text::{chain_at, char_to_utf16, find_word, line_of, path_to_uri, token_len, uri_to_path, utf16_to_char};
+use crate::text::{chain_at, char_to_utf16, find_word, in_code, line_of, path_to_uri, token_len, uri_to_path, utf16_to_char};
 
 struct Doc {
     text: String,
@@ -46,7 +47,9 @@ const SERVER_NOT_INITIALIZED: i64 = -32002;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
-const SUPPORTED: &[&str] = &["textDocument/hover", "textDocument/definition", "textDocument/completion", "textDocument/formatting", "textDocument/codeAction"];
+/// LSP `RequestFailed`: the request was valid but cannot be carried out.
+const REQUEST_FAILED: i64 = -32803;
+const SUPPORTED: &[&str] = &["textDocument/hover", "textDocument/definition", "textDocument/completion", "textDocument/formatting", "textDocument/codeAction", "textDocument/rename", "textDocument/prepareRename"];
 
 impl<W: Write> Server<W> {
     pub fn new(out: W) -> Self {
@@ -101,6 +104,14 @@ impl<W: Write> Server<W> {
             "textDocument/completion" => self.completion(&params),
             "textDocument/formatting" => self.formatting(&params),
             "textDocument/codeAction" => self.code_action(&params),
+            "textDocument/prepareRename" => self.prepare_rename(&params),
+            "textDocument/rename" => match self.rename(&params) {
+                Ok(v) => Some(v),
+                Err(m) => {
+                    self.error(&id, REQUEST_FAILED, &m)?;
+                    return Ok(Flow::Continue);
+                }
+            },
             _ => None,
         };
         match result {
@@ -122,7 +133,8 @@ impl<W: Write> Server<W> {
                 "definitionProvider": true,
                 "completionProvider": {"triggerCharacters": ["."], "resolveProvider": false},
                 "documentFormattingProvider": true,
-                "codeActionProvider": {"codeActionKinds": ["quickfix"]}
+                "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                "renameProvider": {"prepareProvider": true}
             },
             "serverInfo": {"name": "zal-lsp", "version": env!("CARGO_PKG_VERSION")}
         })
@@ -345,6 +357,118 @@ impl<W: Write> Server<W> {
         let c = c.unwrap_or(0);
         let r = json!({"start": {"line": dline.saturating_sub(1), "character": char_to_utf16(tl, c)}, "end": {"line": dline.saturating_sub(1), "character": char_to_utf16(tl, c + name.chars().count())}});
         Some(json!({"uri": path_to_uri(&normalize(&path)), "range": r}))
+    }
+
+    /// The symbol under the cursor as a rename target: its definition key
+    /// (file, line, name), the word's range and the symbol kind check.
+    fn rename_target(&self, p: &Value) -> Result<(String, (PathBuf, u32, String), Value), String> {
+        let (uri, line, ch) = Self::pos(p).ok_or("missing textDocument or position")?;
+        let doc = self.docs.get(&uri).ok_or("document is not open")?;
+        let ctx = self.ctx(&uri).ok_or("the program does not load; fix the import errors first")?;
+        let l = line_of(&doc.text, line);
+        let ci = utf16_to_char(l, ch);
+        if !in_code(l, ci) {
+            return Err("nothing to rename inside a comment or string".into());
+        }
+        let (chain, s, e) = chain_at(l, ci).ok_or("no name at the cursor")?;
+        let sym = ctx.resolve(&chain, line as u32 + 1, l).ok_or("no ZAL declaration found for this name")?;
+        match &sym {
+            Sym::Builtin(_) | Sym::Keyword(_) => return Err("builtins and keywords cannot be renamed".into()),
+            Sym::Alias { .. } => return Err("rename an import alias by editing its `as` clause".into()),
+            Sym::Effect { .. } | Sym::Item { item: Item::Extern { .. }, .. } => return Err("an extern's name is the host operation's name; rename it in the host first".into()),
+            Sym::Field { .. } => return Err("renaming record fields is not supported yet".into()),
+            _ => {}
+        }
+        let (unit, dline, name) = ctx.definition(&sym).ok_or("no declaration for this name")?;
+        let path = if unit == 0 { normalize(&doc.path) } else { normalize(&ctx.file_of(unit)) };
+        let range = json!({"start": {"line": line, "character": char_to_utf16(l, s)}, "end": {"line": line, "character": char_to_utf16(l, e)}});
+        Ok((name.clone(), (path, dline, name), range))
+    }
+
+    fn prepare_rename(&self, p: &Value) -> Option<Value> {
+        match self.rename_target(p) {
+            Ok((name, _, range)) => Some(json!({"range": range, "placeholder": name})),
+            Err(_) => Some(Value::Null),
+        }
+    }
+
+    /// Rename a declaration and every reference in the program of the open
+    /// file (the entry and all modules it loads). Each occurrence is resolved
+    /// in its own file and only renamed when it means the same declaration.
+    fn rename(&self, p: &Value) -> Result<Value, String> {
+        let new = p.get("newName").and_then(Value::as_str).ok_or("missing newName")?.to_string();
+        if !new.starts_with(|c: char| c.is_alphabetic() || c == '_') || !new.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(format!("`{new}` is not a valid ZAL name"));
+        }
+        if zal_compiler::lexer::KEYWORDS.contains(&new.as_str()) {
+            return Err(format!("`{new}` is a keyword"));
+        }
+        let (old, key, _) = self.rename_target(p)?;
+        if new == old {
+            return Ok(json!({"changes": {}}));
+        }
+        let (uri, _, _) = Self::pos(p).ok_or("missing position")?;
+        let ctx = self.ctx(&uri).ok_or("program not loaded")?;
+        // A clash with another declaration of the same module would change
+        // what other references mean.
+        let def_unit = (0..ctx.loaded.units.len()).find(|&u| normalize(&self.unit_path(&uri, &ctx, u)) == key.0);
+        if let Some(u) = def_unit {
+            if ctx.loaded.units[u].ast.items.iter().any(|i| i.name() == new) {
+                return Err(format!("`{new}` is already declared in this module"));
+            }
+        }
+        let open = self.open_texts();
+        let mut changes = serde_json::Map::new();
+        for u in 0..ctx.loaded.units.len() {
+            let path = self.unit_path(&uri, &ctx, u);
+            let text = self.text_of(&path).unwrap_or_default();
+            if !text.contains(old.as_str()) {
+                continue;
+            }
+            // Resolve occurrences with this file as the entry.
+            let mut read = |q: &Path| match open.get(&normalize(q)) {
+                Some(t) => Ok(t.clone()),
+                None => std::fs::read_to_string(q),
+            };
+            let a = zal_compiler::analyze_with(&path, &self.roots(&path), &mut read);
+            let Some(loaded) = a.loaded.as_ref() else { continue };
+            let fctx = Ctx { loaded, locals: &a.locals, file: loaded.units[0].ast.file.clone() };
+            let mut edits = vec![];
+            for (li, l) in text.lines().enumerate() {
+                let mut from = 0;
+                while let Some(c) = find_word(l, &old, from) {
+                    from = c + 1;
+                    if !in_code(l, c) {
+                        continue;
+                    }
+                    let Some((chain, s, e)) = chain_at(l, c) else { continue };
+                    let hit = match fctx.resolve(&chain, li as u32 + 1, l).and_then(|sym| fctx.definition(&sym)) {
+                        Some((du, dl, dn)) => {
+                            let dp = if du == 0 { normalize(&path) } else { normalize(&fctx.file_of(du)) };
+                            (dp, dl, dn) == key
+                        }
+                        // The declaration itself (`enum E { Low }` variants
+                        // do not resolve on their own line).
+                        None => normalize(&path) == key.0 && li as u32 + 1 == key.1,
+                    };
+                    if hit {
+                        edits.push(json!({"range": {"start": {"line": li, "character": char_to_utf16(l, s)}, "end": {"line": li, "character": char_to_utf16(l, e)}}, "newText": new}));
+                    }
+                }
+            }
+            if !edits.is_empty() {
+                changes.insert(path_to_uri(&normalize(&path)), Value::Array(edits));
+            }
+        }
+        Ok(json!({"changes": changes}))
+    }
+
+    fn unit_path(&self, uri: &str, ctx: &Ctx<'_>, u: usize) -> PathBuf {
+        if u == 0 {
+            self.docs.get(uri).map(|d| d.path.clone()).unwrap_or_default()
+        } else {
+            ctx.file_of(u)
+        }
     }
 
     fn completion(&self, p: &Value) -> Option<Value> {

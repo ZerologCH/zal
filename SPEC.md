@@ -1,4 +1,4 @@
-# ZAL Language Specification — v0.4 (stage-0)
+# ZAL Language Specification — v0.5 (stage-0)
 
 Status: implemented by the stage-0 compiler in `compiler/` and the VM in `vm/`.
 Everything in this document is covered by the test suite (`cargo test`) unless
@@ -37,6 +37,15 @@ a private or missing member is a compile error naming the module, with a fix
 hint. Two modules may declare the same name (`helper`, `Config`) without
 conflict. A name listed in `{ }` must not also be declared in the importing
 module or be imported from a second module.
+
+**Re-exports (0.5).** `pub import "<path>" [as <alias>] { name, ... }` also
+makes the listed names public members of the importing module, so a facade
+module can collect an API: after `pub import "core/math.zal" { double, Point }`
+in `api.zal`, importers write `api.double(..)`, `api.Point { .. }` or
+`import "api.zal" { double }`. A re-exported member is the original
+declaration (same IR name, no wrapper); chains of re-exports resolve. A
+re-export lists its names (there is no glob form), only path imports can be
+re-exported, and a private name cannot be passed on.
 
 **Externs across modules.** An extern names a host operation; its host name
 and effect (`tool.build`) do not depend on the module. Several modules may
@@ -82,16 +91,19 @@ do not continue across a line break. `a\n(b)` is two statements.
 ```ebnf
 file      = "module" dotted { import } { item } ;
 import    = "import" dotted                                   (* legacy, shared namespace *)
-          | "import" STRING [ "as" IDENT ] [ "{" IDENT { "," IDENT } "}" ] ;
+          | [ "pub" ] "import" STRING [ "as" IDENT ] [ "{" IDENT { "," IDENT } "}" ] ;
 item      = [ "pub" ] ( record | enum | extern | func ) | test ;
-tparams   = "<" IDENT { "," IDENT } ">" ;                    (* 0.4, §13 *)
+tparams    = "<" IDENT { "," IDENT } ">" ;                    (* 0.4, §13: records and enums *)
+fn_tparams = "<" tparam { "," tparam } ">" ;                  (* 0.5, §13: functions *)
+tparam     = IDENT [ ":" bound { "+" bound } ] ;
+bound      = "Eq" | "Ord" | "Show" ;
 record    = "type" IDENT [ tparams ] "=" "{" [ field { "," field } [","] ] "}"
           | "struct" IDENT [ tparams ] "{" [ field { "," field } [","] ] "}" ;
 field     = IDENT ":" type ;
 enum      = "enum" IDENT [ tparams ] "{" [ variant { "," variant } [","] ] "}" ;
 variant   = IDENT [ "(" type ")" ] ;
 extern    = "extern" KIND IDENT params "->" type ;          (* KIND: tool net file secret worker deploy *)
-func      = ("fn" | "task" | "workflow") IDENT [ tparams ] params [ "->" type ] { clause } block ;
+func      = ("fn" | "task" | "workflow") IDENT [ fn_tparams ] params [ "->" type ] { clause } block ;
 test      = "test" STRING { clause } block ;
 clause    = "requires" effect { "," effect }
           | "budget" "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
@@ -158,7 +170,7 @@ nesting is a compile error.
 | records, enums | nominal; declared with `type` and `enum`, optionally generic (`Box<T>`, §13) |
 | `fn(A, B) -> R` | pure function value (closure or function reference, §13) |
 | `task(A) -> R requires(e, ..)` | function value that may use the listed effects |
-| `BudgetError` | built-in enum of programs with `budget(..)` scopes: `Timeout`, `Steps`, `ToolCalls`, `Retries`, `Tokens`, `Cost` |
+| `BudgetError` | built-in enum of programs with `budget(..)` scopes: `Timeout`, `Steps`, `ToolCalls`, `Retries`, `Tokens`, `Cost`, `Memory` (0.5) |
 
 Type inference is local (unification). Function signatures are explicit; a
 missing return type means `Unit`. Empty containers and `None` take their type
@@ -278,9 +290,8 @@ are ceilings for every key in the VM and Cranelift/x64 backends (the frozen
 `zal native` reference backend enforces only `timeout_ms`, `max_parallel` and
 `max_tool_calls`). Under a cap on `max_retries` the VM refuses a
 program with `retry` blocks that does not name `max_retries` itself, because
-nothing would count them (SECURITY.md, "Known limits").
-Budgets of nested workflows called from another workflow are not enforced (*reserved*: use a `budget(..)` scope instead);
-memory budgets are *reserved*.
+nothing would count them (SECURITY.md, "Known limits"). Budgets of nested workflows called from another
+workflow are not enforced (*reserved*: use a `budget(..)` scope instead).
 
 ### 8.1 Nested budget scopes (0.4)
 
@@ -307,8 +318,22 @@ own fiber in a new budget scope. Keys (each a positive literal):
 | `max_retries` | repeated `retry` attempts (the first attempt is not a retry) | attempts |
 | `max_tokens` | tokens the host reports for calls made in the scope | tokens |
 | `max_cost_micros` | cost the host reports, as an integer (1 USD = 1_000_000) | micro-units |
+| `max_alloc_bytes` | bytes allocated by data-sized operations in the scope (0.5, below) | bytes |
 
-`max_parallel` is only allowed on a workflow.
+`max_parallel` is allowed on a workflow and (since 0.5) on nested scopes, where it bounds the host calls in flight inside the scope; a full scope does not block calls outside it.
+
+`max_alloc_bytes` (0.5, error `BudgetError.Memory`) is cumulative and
+deterministic, not a live heap measurement: it charges the bytes of every
+string a scope creates with `+`, interpolation, `str`, `json_str` or
+`json_get_str`, 16 bytes per list element created (`[..]` literals, `push`,
+`range`, `map_keys`) and the key plus slot size per `map_set`
+(`map_with_capacity` charges its slots up front). The charge is made before
+the allocation, so a scope whose program doubles a string fails at the limit
+instead of exhausting the machine. Values received from host calls are not
+charged (hosts bound their responses). Because allocations are counted in
+the interpreter, a fiber under a memory limit runs interpreted even when the
+program has machine code; other fibers keep their native code. A host can
+cap every run with the policy cap `max_alloc_bytes`.
 
 - **Only narrowing.** Usage is charged to the scope *and every enclosing scope*
   (and the workflow budget), so an inner scope can never allow more than an
@@ -538,6 +563,24 @@ function may receive and pass on a `Secret<T>`. Instantiation that does not
 terminate (a generic function calling itself with an ever larger type
 argument) is an error.
 
+**Bounds (0.5).** A type parameter of a `fn`, `task` or `workflow` can carry
+bounds: `fn max_of<T: Ord>(xs: List<T>, init: T) -> T`,
+`fn contains<T: Eq>(..)`, `fn label<T: Show>(x: T) -> Str`, several joined
+with `+` (`<T: Ord + Show, U>`). The bounds are fixed:
+
+| bound | allows on `T` | met by |
+|---|---|---|
+| `Eq` | `==`, `!=` (also on `List<T>`, `Option<T>`, tuples, generic instances) | every type without a secret, function value or task handle |
+| `Ord` | `<`, `<=`, `>`, `>=`; implies `Eq` | `Int`, `Dur`, `Str` |
+| `Show` | `str`, `print`, `json_str` and the other text sinks | every type without a secret or function value |
+
+Every call site checks its type arguments against the bounds; generic code
+that passes its own type parameter on must declare at least the callee's
+bounds (`fn g<U: Eq>(a: U) -> Bool { contains([a], a) }`). No bound is met
+by `Secret<T>` or a function value, so bounds open no way to compare or print
+a secret. Records and enums take no bounds. Instances are still compiled with
+concrete types, so the checks of §12 apply again per instance.
+
 **Closures and function values.** `|x| x + 1`, `|a: Int, b: Int| -> Int { a + b }`
 and `|| 42` are closures; a declared `fn`/`task`/`workflow` used as a value
 (`map(xs, double)`, `lib.twice`) is a function value without captures.
@@ -572,8 +615,8 @@ IR v1/v2 that every backend runs identically. The frozen `zal native` and x64
 backends are not extended (`zal native` refuses generic and closure
 programs).
 
-Reserved for later versions: trait-like bounds on type parameters, closures
-that capture by reference, re-exports (`pub import`), glob imports.
+Reserved for later versions: user-defined bounds (traits), closures
+that capture by reference, glob imports.
 
 ## 14. Tooling: diagnostics and the language server
 

@@ -172,6 +172,9 @@ pub struct Compiler {
     gtypes: HashMap<String, GenericType>,
     /// Type parameter bindings of the declaration being checked.
     tenv: HashMap<String, Ty>,
+    /// Bounds of the rigid type parameters in the generic body being checked
+    /// (ZAL 0.5: `Eq`, `Ord`, `Show`).
+    pbounds: HashMap<String, Vec<String>>,
     /// Instances: name (`map<Int, Str>`) -> function index.
     /// By name and type arguments, not by their text.
     instances: HashMap<(String, Vec<Ty>), u32>,
@@ -191,7 +194,7 @@ pub struct Compiler {
     uncounted_retries: bool,
 }
 
-const BUDGET_KEYS: &str = "timeout, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros";
+const BUDGET_KEYS: &str = "timeout, max_tool_calls, max_steps, max_retries, max_tokens, max_cost_micros, max_alloc_bytes";
 
 /// A parameter, `let` or `for` binding and its type, as the checker inferred it.
 #[derive(Clone, Debug)]
@@ -210,6 +213,9 @@ pub struct Analysis {
 }
 
 /// Builtins that turn their argument into text a log, trace or tool could see.
+/// Bounds a type parameter can carry (ZAL 0.5).
+const BOUNDS: &[&str] = &["Eq", "Ord", "Show"];
+
 const TEXT_SINKS: &[&str] = &["str", "print", "json_str", "json_get_str"];
 
 fn effect_allowed(declared: &[String], eff: &str) -> bool {
@@ -259,6 +265,7 @@ pub fn analyze(modules: &[Module], fuse_ops: bool, host_names: &HashMap<String, 
         gfuncs: HashMap::new(),
         gtypes: HashMap::new(),
         tenv: HashMap::new(),
+        pbounds: HashMap::new(),
         instances: HashMap::new(),
         inst_reqs: vec![],
         inst_queue: vec![],
@@ -771,6 +778,11 @@ impl Compiler {
                             return self.err(f.line, "a `test` cannot have type parameters");
                         }
                         self.bind_tparams(&f.tparams, f.line)?;
+                        for (t, bs) in f.tparams.iter().zip(&f.bounds) {
+                            if let Some(b) = bs.iter().find(|b| !BOUNDS.contains(&b.as_str())) {
+                                return self.err(f.line, format!("unknown bound `{b}` on type parameter `{t}`; the bounds are {}", BOUNDS.join(", ")));
+                            }
+                        }
                         let params: Vec<Ty> = f.params.iter().map(|(_, t)| self.texpr(t)).collect::<CResult<_>>()?;
                         let ret = match &f.ret {
                             Some(t) => self.texpr(t)?,
@@ -1265,8 +1277,22 @@ impl Compiler {
         let idx = self.out.len() as u32;
         self.out.push(None);
         self.tenv = f.tparams.iter().map(|t| (t.clone(), Ty::Param(t.clone()))).collect();
-        let r = self.function_with(f, &f.name, idx, g.params.clone(), g.ret.clone(), g.effects.clone());
+        self.pbounds = f.tparams.iter().cloned().zip(f.bounds.iter().cloned()).collect();
+        let mut r = self.function_with(f, &f.name, idx, g.params.clone(), g.ret.clone(), g.effects.clone());
+        if r.is_ok() {
+            // Generic calls inside the body pass rigid parameters on; their
+            // bounds must follow from ours, for every instance.
+            for i in reqs..self.inst_reqs.len() {
+                let (name, line) = (self.inst_reqs[i].name.clone(), self.inst_reqs[i].line);
+                let targs: Vec<Ty> = self.inst_reqs[i].targs.iter().map(|t| close(&self.subst, t)).collect();
+                if let Err(e) = self.check_bounds(&name, &targs, line) {
+                    r = Err(e);
+                    break;
+                }
+            }
+        }
         self.tenv.clear();
+        self.pbounds.clear();
         self.out.truncate(out_len);
         self.replay.retain(|k, _| (*k as usize) < out_len);
         self.ckpts.truncate(ckpts);
@@ -1375,6 +1401,10 @@ impl Compiler {
         let r = &self.inst_reqs[req];
         let targs: Vec<Ty> = r.targs.iter().map(|t| close(&self.subst, t)).collect();
         let (name, file, line) = (r.name.clone(), r.file.clone(), r.line);
+        if let Err(mut e) = self.check_bounds(&name, &targs, line) {
+            e.file = file;
+            return Err(e);
+        }
         let key = format!("{name}<{}>", targs.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", "));
         let id = (name.clone(), targs.clone());
         if let Some(i) = self.instances.get(&id) {
@@ -1428,21 +1458,27 @@ impl Compiler {
             }
             match (k.as_str(), &e.kind) {
                 ("timeout", ExprKind::Dur(ms)) if *ms > 0 => b.timeout_ms = Some(*ms),
-                ("max_parallel", ExprKind::Int(n)) if workflow && *n > 0 && u32::try_from(*n).is_ok() => b.max_parallel = Some(*n as u32),
-                ("max_parallel", _) if !workflow => {
-                    return self.err(e.line, "budget `max_parallel` is only allowed on a workflow; a nested budget limits time, steps, retries, tool calls, tokens and cost")
-                }
+                // ZAL 0.5: also on nested scopes, where it bounds the host
+                // calls in flight inside the scope.
+                ("max_parallel", ExprKind::Int(n)) if *n > 0 && u32::try_from(*n).is_ok() => b.max_parallel = Some(*n as u32),
                 ("max_tool_calls", ExprKind::Int(n)) => b.max_tool_calls = Some(pos(n)?),
                 ("max_steps", ExprKind::Int(n)) => b.max_steps = Some(pos(n)?),
                 ("max_retries", ExprKind::Int(n)) => b.max_retries = Some(pos(n)?),
                 ("max_tokens", ExprKind::Int(n)) => b.max_tokens = Some(pos(n)?),
                 ("max_cost_micros", ExprKind::Int(n)) => b.max_cost_micros = Some(pos(n)?),
-                ("timeout" | "max_parallel" | "max_tool_calls" | "max_steps" | "max_retries" | "max_tokens" | "max_cost_micros", _) => {
-                    let unit = if k == "timeout" { " duration (e.g. `30s`)" } else if k == "max_cost_micros" { " integer in micro-units (1 USD = 1_000_000)" } else { "" };
+                ("max_alloc_bytes", ExprKind::Int(n)) => b.max_alloc_bytes = Some(pos(n)?),
+                ("timeout" | "max_parallel" | "max_tool_calls" | "max_steps" | "max_retries" | "max_tokens" | "max_cost_micros" | "max_alloc_bytes", _) => {
+                    let unit = match k.as_str() {
+                        "timeout" => " duration (e.g. `30s`)",
+                        "max_cost_micros" => " integer in micro-units (1 USD = 1_000_000)",
+                        "max_alloc_bytes" => " integer in bytes (e.g. `16_000_000`)",
+                        _ => "",
+                    };
                     return self.err(e.line, format!("budget `{k}` needs a positive literal{unit}"));
                 }
                 _ => {
-                    let keys = if workflow { format!("{BUDGET_KEYS}, max_parallel") } else { BUDGET_KEYS.to_string() };
+                    let _ = workflow;
+                    let keys = format!("{BUDGET_KEYS}, max_parallel");
                     return self.err(e.line, format!("unknown budget key `{k}` ({keys})"));
                 }
             }
@@ -1454,13 +1490,15 @@ impl Compiler {
     /// VM enforces every enclosing scope at run time anyway).
     fn check_narrowing(&self, b: &ir::Budget, line: u32) -> CResult<()> {
         for (outer, oline) in self.budget_stack.iter().rev() {
-            let pairs: [(&str, Option<i128>, Option<i128>, &str); 6] = [
+            let pairs: [(&str, Option<i128>, Option<i128>, &str); 8] = [
+                ("max_parallel", b.max_parallel.map(i128::from), outer.max_parallel.map(i128::from), ""),
                 ("timeout", b.timeout_ms.map(i128::from), outer.timeout_ms.map(i128::from), "ms"),
                 ("max_tool_calls", b.max_tool_calls.map(i128::from), outer.max_tool_calls.map(i128::from), ""),
                 ("max_steps", b.max_steps.map(i128::from), outer.max_steps.map(i128::from), ""),
                 ("max_retries", b.max_retries.map(i128::from), outer.max_retries.map(i128::from), ""),
                 ("max_tokens", b.max_tokens.map(i128::from), outer.max_tokens.map(i128::from), ""),
                 ("max_cost_micros", b.max_cost_micros.map(i128::from), outer.max_cost_micros.map(i128::from), ""),
+                ("max_alloc_bytes", b.max_alloc_bytes.map(i128::from), outer.max_alloc_bytes.map(i128::from), " bytes"),
             ];
             for (k, inner, out, unit) in pairs {
                 if let (Some(i), Some(o)) = (inner, out) {
@@ -2700,6 +2738,17 @@ impl Compiler {
             return self.err(line, format!("operator {op:?} cannot use function values (`{t}`): functions have no order or equality, and a closure may capture a secret"));
         }
         if let Ty::Param(p) = &t {
+            let need = match op {
+                BinOp::Eq | BinOp::Ne => Some("Eq"),
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some("Ord"),
+                _ => None,
+            };
+            if let Some(b) = need {
+                if self.param_has(p, b) {
+                    return Ok(());
+                }
+                return self.err(line, format!("operator {op:?} needs the bound `{b}` on type parameter `{p}`; declare `<{p}: {b}>` or take a function parameter such as `cmp: fn({p}, {p}) -> Bool`"));
+            }
             return self.err(line, format!("operator {op:?} is not defined for type parameter `{p}`: generic code cannot inspect its type parameters; take a function parameter such as `f: fn({p}, {p}) -> {p}`"));
         }
         if !t.contains_secret() {
@@ -2772,12 +2821,12 @@ impl Compiler {
             BinOp::Mul => (Op::Mul, t == Ty::Int, t.clone()),
             BinOp::Div => (Op::Div, t == Ty::Int, t.clone()),
             BinOp::Mod => (Op::Mod, t == Ty::Int, t.clone()),
-            BinOp::Eq => (Op::Eq, !matches!(t, Ty::Task(_)) && !self.has_param(&t), Ty::Bool),
-            BinOp::Ne => (Op::Ne, !matches!(t, Ty::Task(_)) && !self.has_param(&t), Ty::Bool),
-            BinOp::Lt => (Op::Lt, matches!(t, Ty::Int | Ty::Dur | Ty::Str), Ty::Bool),
-            BinOp::Le => (Op::Le, matches!(t, Ty::Int | Ty::Dur | Ty::Str), Ty::Bool),
-            BinOp::Gt => (Op::Gt, matches!(t, Ty::Int | Ty::Dur | Ty::Str), Ty::Bool),
-            BinOp::Ge => (Op::Ge, matches!(t, Ty::Int | Ty::Dur | Ty::Str), Ty::Bool),
+            BinOp::Eq => (Op::Eq, !matches!(t, Ty::Task(_)) && (!self.has_param(&t) || self.satisfies(&t, "Eq")), Ty::Bool),
+            BinOp::Ne => (Op::Ne, !matches!(t, Ty::Task(_)) && (!self.has_param(&t) || self.satisfies(&t, "Eq")), Ty::Bool),
+            BinOp::Lt => (Op::Lt, matches!(t, Ty::Int | Ty::Dur | Ty::Str) || self.satisfies_param(&t, "Ord"), Ty::Bool),
+            BinOp::Le => (Op::Le, matches!(t, Ty::Int | Ty::Dur | Ty::Str) || self.satisfies_param(&t, "Ord"), Ty::Bool),
+            BinOp::Gt => (Op::Gt, matches!(t, Ty::Int | Ty::Dur | Ty::Str) || self.satisfies_param(&t, "Ord"), Ty::Bool),
+            BinOp::Ge => (Op::Ge, matches!(t, Ty::Int | Ty::Dur | Ty::Str) || self.satisfies_param(&t, "Ord"), Ty::Bool),
             BinOp::And | BinOp::Or => unreachable!(),
         };
         if !ok {
@@ -2788,6 +2837,71 @@ impl Compiler {
         }
         self.emit(code, line);
         Ok(res)
+    }
+
+    /// Does rigid type parameter `p` carry bound `b`? `Ord` implies `Eq`.
+    fn param_has(&self, p: &str, b: &str) -> bool {
+        self.pbounds.get(p).is_some_and(|bs| bs.iter().any(|x| x == b || (b == "Eq" && x == "Ord")))
+    }
+
+    /// `t` is a rigid type parameter with bound `b`.
+    fn satisfies_param(&self, t: &Ty, b: &str) -> bool {
+        matches!(self.prune(t), Ty::Param(p) if self.param_has(&p, b))
+    }
+
+    /// Does type `t` meet bound `b`? Unsettled variables pass: the instance
+    /// is checked again with its concrete type arguments.
+    fn satisfies(&self, t: &Ty, b: &str) -> bool {
+        let t = self.prune(t);
+        if let Ty::Param(p) = &t {
+            return self.param_has(p, b);
+        }
+        if matches!(t, Ty::Var(_)) {
+            return true;
+        }
+        let inner = |t: &Ty| self.satisfies(t, b);
+        match b {
+            "Ord" => matches!(t, Ty::Int | Ty::Dur | Ty::Str | Ty::Never),
+            // Equality and text are structural: no secrets, no function
+            // values; equality also no task handles.
+            _ => {
+                if t.contains_secret() || t.contains_fn() || (b == "Eq" && t.contains_task()) {
+                    return false;
+                }
+                match &t {
+                    Ty::List(a) | Ty::Map(a) | Ty::Option(a) | Ty::Task(a) => inner(a),
+                    Ty::Result(x, y) => inner(x) && inner(y),
+                    Ty::Tuple(ts) | Ty::App(_, ts) => ts.iter().all(inner),
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    /// Check the type arguments of a call of generic `name` against its bounds.
+    fn check_bounds(&self, name: &str, targs: &[Ty], line: u32) -> CResult<()> {
+        let Some(g) = self.gfuncs.get(name) else { return Ok(()) };
+        for ((tp, bs), t) in g.decl.tparams.iter().zip(&g.decl.bounds).zip(targs) {
+            for b in bs {
+                if !self.satisfies(t, b) {
+                    let t = self.prune(t);
+                    // Name only what is actually wrong with this type, so the
+                    // diagnostic code matches it (secret-leak vs. generic).
+                    let why = if b == "Ord" {
+                        "only `Int`, `Dur` and `Str` are ordered"
+                    } else if t.contains_secret() {
+                        "a secret cannot be compared or turned into text"
+                    } else if t.contains_fn() {
+                        "function values have no equality and no text form"
+                    } else {
+                        "task handles cannot be compared"
+                    };
+                    let fix = if let Ty::Param(p) = &t { format!("; add the bound to `{p}`: `<{p}: {b}>`") } else { format!("; call `{name}` with a type that meets `{b}`") };
+                    return self.err(line, format!("type argument `{t}` of `{name}` does not meet the bound `{tp}: {b}`: {why}{fix}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn has_param(&self, t: &Ty) -> bool {
@@ -3038,8 +3152,8 @@ impl Compiler {
             if let Some(t) = params.iter().map(|p| self.prune(p)).find(Ty::contains_fn) {
                 return self.err(line, format!("`{name}` cannot turn a function value into text (`{t}`): a closure may capture a secret"));
             }
-            if let Some(t) = params.iter().map(|p| self.prune(p)).find(|t| self.has_param(t)) {
-                return self.err(line, format!("`{name}` cannot turn a value of a type parameter into text (`{t}`): generic code cannot inspect its type parameters; take a function parameter such as `show: fn(T) -> Str`"));
+            if let Some(t) = params.iter().map(|p| self.prune(p)).find(|t| self.has_param(t) && !self.satisfies(t, "Show")) {
+                return self.err(line, format!("`{name}` cannot turn a value of a type parameter into text (`{t}`) without the bound `Show`; declare `<T: Show>` or take a function parameter such as `show: fn(T) -> Str`"));
             }
         }
         match b {

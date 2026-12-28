@@ -24,6 +24,9 @@ pub struct Use {
     pub line: u32,
     /// Column of the path string.
     pub col: u32,
+    /// `pub import "x.zal" { a, B }` (ZAL 0.5): the listed names become public
+    /// members of the importing module as well (a re-export).
+    pub public: bool,
 }
 
 impl Use {
@@ -83,6 +86,9 @@ pub struct FuncDecl {
     pub name: String,
     /// Type parameters (`fn map<T, U>(..)`, ZAL 0.4); empty for ordinary functions.
     pub tparams: Vec<String>,
+    /// Bounds per type parameter (`fn max<T: Ord>(..)`, ZAL 0.5), parallel to
+    /// `tparams`; an empty list means unbounded.
+    pub bounds: Vec<Vec<String>>,
     pub params: Vec<(String, TypeExpr)>,
     pub ret: Option<TypeExpr>,
     pub requires: Vec<String>,
@@ -125,6 +131,22 @@ impl std::fmt::Display for TypeExpr {
 }
 
 /// `<T, U>` after a declaration name (empty without type parameters).
+/// Type parameters with their bounds: `<T: Eq + Show, U>`.
+pub fn bounded_tparams_text(tparams: &[String], bounds: &[Vec<String>]) -> String {
+    if tparams.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = tparams
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match bounds.get(i) {
+            Some(b) if !b.is_empty() => format!("{t}: {}", b.join(" + ")),
+            _ => t.clone(),
+        })
+        .collect();
+    format!("<{}>", parts.join(", "))
+}
+
 pub fn tparams_text(tparams: &[String]) -> String {
     if tparams.is_empty() {
         String::new()

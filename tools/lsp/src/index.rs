@@ -111,7 +111,7 @@ pub fn signature(item: &Item) -> String {
                 FuncKind::Workflow => "workflow",
                 FuncKind::Test => return format!("test {:?}", f.name),
             };
-            let mut s = format!("{}{kw} {}{}({})", vis(f.public), f.name, tparams_text(&f.tparams), params_str(&f.params));
+            let mut s = format!("{}{kw} {}{}({})", vis(f.public), f.name, bounded_tparams_text(&f.tparams, &f.bounds), params_str(&f.params));
             if let Some(r) = &f.ret {
                 s.push_str(&format!(" -> {}", ty_str(r)));
             }

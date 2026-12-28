@@ -1,0 +1,7 @@
+// expect-error: `hidden` is private to module
+// expect-hint: pub
+module t
+import "lib.zal" as lib
+fn f() -> Int {
+    lib.hidden()
+}

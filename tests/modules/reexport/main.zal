@@ -1,0 +1,11 @@
+module reexport.main
+
+// ZAL 0.5 re-exports: `facade.zal` passes on members of two core modules,
+// one of them through a second facade (a chain), and keeps its own.
+import "facade.zal" as api { triple }
+
+pub fn total(n: Int) -> Int {
+    let p = api.Point { x: api.double(n), y: triple(n) }
+    api.quad(p.x) + p.y + api.sum(api.pair<Int>(1, 2))
+}
+

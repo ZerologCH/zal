@@ -31,6 +31,9 @@ pub struct Usage {
     pub tokens: u64,
     /// Cost reported by host calls, in micro-units.
     pub cost_micros: u64,
+    /// Bytes allocated by data-sized operations (ZAL 0.5, `max_alloc_bytes`);
+    /// only charged in runs and scopes that set that limit.
+    pub alloc_bytes: u64,
 }
 
 impl Usage {
@@ -40,6 +43,7 @@ impl Usage {
         self.retries = self.retries.saturating_add(o.retries);
         self.tokens = self.tokens.saturating_add(o.tokens);
         self.cost_micros = self.cost_micros.saturating_add(o.cost_micros);
+        self.alloc_bytes = self.alloc_bytes.saturating_add(o.alloc_bytes);
     }
 
     pub fn is_zero(&self) -> bool {
@@ -47,7 +51,12 @@ impl Usage {
     }
 
     pub fn to_json(&self) -> J {
-        json!({ "steps": self.steps, "tool_calls": self.tool_calls, "retries": self.retries, "tokens": self.tokens, "cost_micros": self.cost_micros })
+        let mut j = json!({ "steps": self.steps, "tool_calls": self.tool_calls, "retries": self.retries, "tokens": self.tokens, "cost_micros": self.cost_micros });
+        // Absent unless charged, so journals of unmetered runs keep their 0.4 shape.
+        if self.alloc_bytes > 0 {
+            j["alloc_bytes"] = json!(self.alloc_bytes);
+        }
+        j
     }
 
     /// Parse usage written by `to_json` or reported by a host (`tokens` and
@@ -64,6 +73,7 @@ impl Usage {
                 "retries" => u.retries = n,
                 "tokens" => u.tokens = n,
                 "cost_micros" => u.cost_micros = n,
+                "alloc_bytes" => u.alloc_bytes = n,
                 _ => return Err(format!("unknown usage field `{k}` (tokens, cost_micros)")),
             }
         }
@@ -85,33 +95,106 @@ pub(crate) enum MeterKind {
 
 pub(crate) struct Meter {
     pub(crate) limits: Budget,
-    pub(crate) used: Cell<Usage>,
+    /// Pre-unwrapped limits (`u64::MAX` when unset): `used > limit` is
+    /// identical to `max.is_some_and(|m| used > m)` for every `u64`.
+    max_steps: u64,
+    max_alloc: u64,
+    steps: Cell<u64>,
+    tool_calls: Cell<u64>,
+    retries: Cell<u64>,
+    tokens: Cell<u64>,
+    cost_micros: Cell<u64>,
+    alloc_bytes: Cell<u64>,
     /// `BudgetError` tag of the limit that failed the scope.
     pub(crate) failed: Cell<Option<u16>>,
     pub(crate) kind: MeterKind,
     pub(crate) deadline: Option<Instant>,
+    /// Host calls in flight that were started inside this scope (only
+    /// counted when the scope sets `max_parallel`).
+    pub(crate) inflight: Cell<u32>,
 }
 
 impl Meter {
     pub(crate) fn new(kind: MeterKind, limits: Budget, deadline: Option<Instant>) -> Meter {
-        Meter { limits, used: Cell::new(Usage::default()), failed: Cell::new(None), kind, deadline }
+        let max_steps = limits.max_steps.unwrap_or(u64::MAX);
+        let max_alloc = limits.max_alloc_bytes.unwrap_or(u64::MAX);
+        Meter {
+            limits,
+            max_steps,
+            max_alloc,
+            steps: Cell::new(0),
+            tool_calls: Cell::new(0),
+            retries: Cell::new(0),
+            tokens: Cell::new(0),
+            cost_micros: Cell::new(0),
+            alloc_bytes: Cell::new(0),
+            failed: Cell::new(None),
+            kind,
+            deadline,
+            inflight: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn usage(&self) -> Usage {
+        Usage {
+            steps: self.steps.get(),
+            tool_calls: self.tool_calls.get(),
+            retries: self.retries.get(),
+            tokens: self.tokens.get(),
+            cost_micros: self.cost_micros.get(),
+            alloc_bytes: self.alloc_bytes.get(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_usage(&self, u: Usage) {
+        self.steps.set(u.steps);
+        self.tool_calls.set(u.tool_calls);
+        self.retries.set(u.retries);
+        self.tokens.set(u.tokens);
+        self.cost_micros.set(u.cost_micros);
+        self.alloc_bytes.set(u.alloc_bytes);
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_alloc(&self, bytes: u64) -> bool {
+        let next = self.alloc_bytes.get().saturating_add(bytes);
+        self.alloc_bytes.set(next);
+        (next > self.max_alloc) | self.failed.get().is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_steps(&self, n: u64) -> bool {
+        let next = self.steps.get().saturating_add(n);
+        self.steps.set(next);
+        (next > self.max_steps) | self.failed.get().is_some()
+    }
+
+    pub(crate) fn add_usage(&self, u: &Usage) {
+        self.steps.set(self.steps.get().saturating_add(u.steps));
+        self.tool_calls.set(self.tool_calls.get().saturating_add(u.tool_calls));
+        self.retries.set(self.retries.get().saturating_add(u.retries));
+        self.tokens.set(self.tokens.get().saturating_add(u.tokens));
+        self.cost_micros.set(self.cost_micros.get().saturating_add(u.cost_micros));
+        self.alloc_bytes.set(self.alloc_bytes.get().saturating_add(u.alloc_bytes));
     }
 
     /// The first limit the usage is over, as a `BudgetError` tag.
     pub(crate) fn exceeded(&self) -> Option<u16> {
-        let u = self.used.get();
         let l = &self.limits;
         let over = |used: u64, max: Option<u64>| max.is_some_and(|m| used > m);
-        if over(u.steps, l.max_steps) {
+        if self.steps.get() > self.max_steps {
             Some(1)
-        } else if self.kind != MeterKind::Run && over(u.tool_calls, l.max_tool_calls) {
+        } else if self.kind != MeterKind::Run && over(self.tool_calls.get(), l.max_tool_calls) {
             Some(2)
-        } else if over(u.retries, l.max_retries) {
+        } else if over(self.retries.get(), l.max_retries) {
             Some(3)
-        } else if over(u.tokens, l.max_tokens) {
+        } else if over(self.tokens.get(), l.max_tokens) {
             Some(4)
-        } else if over(u.cost_micros, l.max_cost_micros) {
+        } else if over(self.cost_micros.get(), l.max_cost_micros) {
             Some(5)
+        } else if self.alloc_bytes.get() > self.max_alloc {
+            Some(6)
         } else {
             None
         }
@@ -132,6 +215,7 @@ pub(crate) fn describe(tag: u16, l: &Budget) -> String {
         3 => format!("more than {} retries", n(l.max_retries)),
         4 => format!("more than {} tokens", n(l.max_tokens)),
         5 => format!("cost above {} micro-units", n(l.max_cost_micros)),
+        6 => format!("more than {} allocated bytes", n(l.max_alloc_bytes)),
         _ => format!("timeout of {} ms", l.timeout_ms.unwrap_or(0)),
     }
 }
@@ -142,8 +226,11 @@ mod tests {
 
     #[test]
     fn usage_json_round_trip_and_validation() {
-        let u = Usage { steps: 3, tool_calls: 2, retries: 1, tokens: 900, cost_micros: 12_500 };
+        let u = Usage { steps: 3, tool_calls: 2, retries: 1, tokens: 900, cost_micros: 12_500, alloc_bytes: 0 };
         assert_eq!(Usage::from_json(&u.to_json()).unwrap(), u);
+        assert!(u.to_json().get("alloc_bytes").is_none());
+        let m = Usage { alloc_bytes: 4096, ..u };
+        assert_eq!(Usage::from_json(&m.to_json()).unwrap(), m);
         assert_eq!(Usage::from_json(&json!({"tokens": 5})).unwrap(), Usage { tokens: 5, ..Usage::default() });
         assert!(Usage::from_json(&json!({"tokens": -1})).is_err());
         assert!(Usage::from_json(&json!({"tokens": 1.5})).is_err());
@@ -161,9 +248,19 @@ mod tests {
     #[test]
     fn first_crossed_limit_wins_and_equal_is_allowed() {
         let m = Meter::new(MeterKind::Scope(0), Budget { max_tokens: Some(10), max_cost_micros: Some(5), ..Budget::default() }, None);
-        m.used.set(Usage { tokens: 10, cost_micros: 5, ..Usage::default() });
+        m.set_usage(Usage { tokens: 10, cost_micros: 5, ..Usage::default() });
         assert_eq!(m.exceeded(), None);
-        m.used.set(Usage { tokens: 11, cost_micros: 6, ..Usage::default() });
+        m.set_usage(Usage { tokens: 11, cost_micros: 6, ..Usage::default() });
         assert_eq!(m.exceeded().map(error_name), Some("Tokens"));
+    }
+
+    #[test]
+    fn alloc_limit_maps_to_memory() {
+        let m = Meter::new(MeterKind::Scope(0), Budget { max_alloc_bytes: Some(100), ..Budget::default() }, None);
+        m.set_usage(Usage { alloc_bytes: 100, ..Usage::default() });
+        assert_eq!(m.exceeded(), None);
+        m.set_usage(Usage { alloc_bytes: 101, ..Usage::default() });
+        assert_eq!(m.exceeded().map(error_name), Some("Memory"));
+        assert_eq!(describe(6, &m.limits), "more than 100 allocated bytes");
     }
 }

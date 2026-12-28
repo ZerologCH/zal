@@ -17,7 +17,7 @@ mod cl_vm {
             // then reports it on run like it does without native code.
             let code = zal_backend_cranelift::jit(p).ok();
             if let Some(c) = &code {
-                vm.set_native(c.table().to_vec());
+                unsafe { vm.set_native(c.table().to_vec()) };
             }
             Vm(vm, code)
         }
@@ -62,7 +62,7 @@ fn cranelift_traps_like_the_interpreter() {
         for arg in [5, i64::MAX - 1] {
             let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
             if native {
-                vm.set_native(code.table().to_vec());
+                unsafe { vm.set_native(code.table().to_vec()) };
             }
             out.push(match vm.run("f", vec![zal_vm::Value::Int(arg)]) {
                 Ok(v) => v.to_string(),
@@ -134,7 +134,7 @@ fn md(a: Int, b: Int) -> Int { a % b }";
         for native in [false, true] {
             let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
             if native {
-                vm.set_native(code.table().to_vec());
+                unsafe { vm.set_native(code.table().to_vec()) };
             }
             out.push(match vm.run(f, args.clone()) {
                 Ok(v) => v.to_string(),

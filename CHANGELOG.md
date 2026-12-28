@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.5.0 — 2026-12-28
+
+Type-parameter bounds, module re-exports, per-scope `max_parallel`, memory
+budgets, cross-module LSP rename, faster VM dispatch, and `unsafe` marking on
+`Vm::set_native` / `zal_aot::run`. Includes all 0.4.1 and 0.4.2 security and
+host-cap fixes.
+
+Breaking changes (what to update):
+
+- **`BudgetError.Memory`:** exhaustive `match` expressions on `BudgetError`
+  must add a `BudgetError.Memory` arm or a `_` arm.
+- **Durable runs across the 0.4 → 0.5 upgrade:** adding `BudgetError.Memory`
+  changes the IR of programs with nested `budget(..)` scopes, so recompiling
+  such a program with 0.5 changes its journal fingerprint and refuses to resume
+  a 0.4.x journal. Finish in-flight runs on 0.4.x, or resume them with the
+  `.zir.json` saved when they started.
+- **`Vm::set_native` and `zal_aot::run` are now `unsafe fn`:** Rust embedders
+  installing machine-code tables must wrap the call in `unsafe { .. }` and
+  uphold that the table was compiled from the same `Program` and stays alive
+  and executable for as long as the `Vm` holds it.
+- **New public struct fields (`zal_ir::Program::uncounted_retries`,
+  `zal_ir::Budget::max_alloc_bytes`, `zal_vm::Usage::alloc_bytes`):** Rust code
+  constructing those structs by hand with exhaustive literals must set the new
+  fields or add `..Default::default()` (`zal_compiler::compile` and
+  `Program::from_json` are unchanged; JSON IR stays backward-compatible and
+  omits absent fields).
+
+New in 0.5.0:
+
+- Bounds on type parameters of functions: `fn max<T: Ord>(..)`,
+  `fn contains<T: Eq>(..)`, `fn label<T: Show>(..)`, combined with `+`
+  (`<T: Ord + Show, U>`). `Eq` allows `==`/`!=` (also on `List<T>`,
+  `Option<T>`, tuples and generic instances of `T`), `Ord` allows `<`, `<=`,
+  `>`, `>=` and implies `Eq`, `Show` allows `str`, `print` and the other text
+  sinks. Type arguments are checked against the bounds at every call site;
+  generic code that passes its own type parameters on must declare at least
+  the callee's bounds. Secrets and function values meet no bound, task
+  handles do not meet `Eq`, only `Int`, `Dur` and `Str` meet `Ord`, so bounds
+  never open a way to compare or print a secret. Records and enums take no
+  bounds (only functions inspect values). Diagnostics with code `generic`
+  and a fix (`declare <T: Ord>`, `add the bound to U`). Unbounded generics
+  behave and compile as in 0.4.
+- Re-exports: `pub import "core/math.zal" { double, Point }` makes the listed
+  names public members of the importing module too (`api.double(..)`,
+  `api.Point { .. }`, also in selective imports `import "api.zal" { double }`).
+  Chains resolve (a facade can re-export what another module re-exports);
+  re-exported members keep their source's identity (no wrapper, same IR).
+  A re-export must list its names and only path imports can be re-exported;
+  private names stay private (`is private to module`).
+- `max_parallel` in nested budget scopes: `budget(max_parallel: 2) { .. }`
+  bounds the host calls in flight that were started inside the scope
+  (including its spawned and parallel fibers). Calls wait for a slot; a full
+  scope never blocks calls outside it. Like every budget key it only narrows:
+  a wider literal than an enclosing scope or the workflow budget is a compile
+  error.
+- Memory budgets: `budget(max_alloc_bytes: 16_000_000) { .. }` (also in the
+  workflow `budget { }` and as policy cap `max_alloc_bytes`) fails the scope
+  with `BudgetError.Memory` once the bytes allocated through data-sized
+  operations (string results, list elements, map entries) cross the limit.
+  Charged before allocating, so a runaway `s = s + s` stops at the limit.
+  Cumulative and identical on VM and Cranelift (fibers under a memory limit
+  run interpreted). Journals of runs without the key are unchanged
+  (`alloc_bytes` only appears when charged).
+- `zal lsp`: rename (`textDocument/rename` with `prepareRename`). Renames a
+  function, task, workflow, type, enum, enum variant or local and every
+  reference in the program of the open file (the entry and all modules it
+  loads): each occurrence is resolved in its own file and only renamed when
+  it means the same declaration, so qualified uses (`math.add`), selective
+  imports and bare calls follow, while comments, strings, shadowing locals and
+  longer names stay. Refused with a reason: externs (host names), record
+  fields (not yet), builtins, keywords, invalid names and clashes with an
+  existing declaration of the module.
+- VM interpreter fast paths (raw stack pointers after IR verification, Rc
+  clone/drop fast paths, single-allocation string building), debug-build
+  per-op stack/local re-checks (`debug_check_op`), and `tools/miri.sh` for
+  running VM tests under Miri with strict provenance.
+- `zal ir` verifies IR before disassembling; IR verifier also rejects
+  `max_parallel: 0` and functions whose last op falls through.
+
 ## 0.4.2 — 2026-12-28
 
 Limits that only the host sets now hold in more cases. See SECURITY.md,

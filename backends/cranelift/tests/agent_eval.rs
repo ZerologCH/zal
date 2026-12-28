@@ -37,7 +37,7 @@ fn run_case(p: &zal_ir::Program, case: &J, cranelift: bool) -> Result<(), String
         let broker = PolicyBroker::from_json(&case.get("policy").cloned().unwrap_or(serde_json::json!({"grant": []})).to_string())?;
         let mut vm = zal_vm::Vm::new(p, host, broker);
         if let Some(c) = &code {
-            vm.set_native(c.table().to_vec());
+            unsafe { vm.set_native(c.table().to_vec()) };
         }
         if case.get("durable").is_some() {
             vm.set_journal("eval", Box::new(store.clone()))?;

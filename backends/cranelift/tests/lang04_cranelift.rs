@@ -18,7 +18,7 @@ mod cl_vm {
             let mut vm = zal_vm::Vm::new(p, host, broker);
             let code = zal_backend_cranelift::jit(p).expect("cranelift compiles every IR v1-v3 program");
             assert!(code.table().iter().all(|f| f.is_some()), "every function has machine code");
-            vm.set_native(code.table().to_vec());
+            unsafe { vm.set_native(code.table().to_vec()) };
             Vm(vm, code)
         }
     }
@@ -82,7 +82,7 @@ fn main(n: Int) -> Int {
         for native in [false, true] {
             let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
             if native {
-                vm.set_native(code.table().to_vec());
+                unsafe { vm.set_native(code.table().to_vec()) };
             }
             let v = vm.run("main", vec![zal_vm::Value::Int(n)]).unwrap();
             seen.push((v.to_string(), vm.stats.steps));

@@ -18,7 +18,7 @@ mod cl_vm {
             let mut vm = zal_vm::Vm::new(p, host, broker);
             let code = zal_backend_cranelift::jit(p).expect("cranelift compiles every IR v2 program");
             assert!(code.table().iter().all(|f| f.is_some()), "every function has machine code");
-            vm.set_native(code.table().to_vec());
+            unsafe { vm.set_native(code.table().to_vec()) };
             Vm(vm, code)
         }
     }
@@ -106,7 +106,7 @@ workflow release(repo: Str, regions: List<Str>) -> Result<List<Str>, Str>
             }
             let mut vm = zal_vm::Vm::new(&p, tools(if run == 0 { "/first" } else { "/resumed" }), broker);
             if let Some(c) = &code {
-                vm.set_native(c.table().to_vec());
+                unsafe { vm.set_native(c.table().to_vec()) };
             }
             vm.set_journal("diff", Box::new(store.clone())).unwrap();
             let result = vm.run("release", vec![zal_vm::value::str_val("app"), regions.clone()]).map(|v| v.to_string()).map_err(|e| e.msg);

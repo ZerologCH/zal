@@ -413,12 +413,14 @@ workflow article(topic: Str) -> Result<Str, Str>
 ```
 
 - `budget(k: v, ..) { body }` returns `Result<T, BudgetError>`; `BudgetError`
-  is `Timeout | Steps | ToolCalls | Retries | Tokens | Cost`. The body is its
+  is `Timeout | Steps | ToolCalls | Retries | Tokens | Cost | Memory`. The body is its
   own scope like a `checkpoint` body (`return` and `?` leave the body).
 - Keys: `timeout` (duration), `max_steps` (calls + started tasks + loop iterations),
   `max_tool_calls`, `max_retries` (repeated `retry` attempts), `max_tokens`,
-  `max_cost_micros` (integer, 1 USD = 1_000_000). `max_parallel` only on a
-  workflow. The workflow `budget { }` accepts the new keys too; crossing one
+  `max_cost_micros` (integer, 1 USD = 1_000_000), `max_alloc_bytes` (0.5:
+  bytes of strings, list elements and map entries created in the scope,
+  charged before allocating). `max_parallel` on a workflow and (0.5) on
+  nested scopes. The workflow `budget { }` accepts the new keys too; crossing one
   there stops the run.
 - An inner budget can only narrow: usage counts against every enclosing
   scope. A literal above an enclosing literal is a compile error; so are 0

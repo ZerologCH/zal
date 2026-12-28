@@ -1,0 +1,8 @@
+module reexport.facade
+
+pub import "core/math.zal" { double, Point }
+pub import "inner.zal" { triple, pair, sum }
+
+pub fn quad(x: Int) -> Int {
+    double(double(x))
+}

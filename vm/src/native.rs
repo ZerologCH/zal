@@ -294,17 +294,17 @@ pub unsafe extern "C" fn zal_rt_upd(local: *mut ZalValue, args: *mut ZalValue, b
         (ZAL_BUILTIN_REMOVE, Value::List(xs)) => {
             let Value::Int(i) = &*args else { return 2 };
             let Some(i) = usize::try_from(*i).ok().filter(|i| *i < xs.len()) else { return 2 };
-            Rc::make_mut(xs).remove(i);
+            crate::value::rc_mut(xs).remove(i);
         }
         (ZAL_BUILTIN_SET, Value::List(xs)) => {
             let Value::Int(i) = &*args else { return 2 };
             let Some(i) = usize::try_from(*i).ok().filter(|i| *i < xs.len()) else { return 2 };
-            Rc::make_mut(xs)[i] = args.add(1).read();
+            crate::value::rc_mut(xs)[i] = args.add(1).read();
         }
         (ZAL_BUILTIN_MAP_SET, Value::Map(m)) => {
             let Value::Str(_) = &*args else { return 2 };
             let Value::Str(k) = args.read() else { unreachable!() };
-            Rc::make_mut(m).insert(k, args.add(1).read());
+            crate::value::rc_mut(m).insert(k, args.add(1).read());
         }
         _ => return 2,
     }
@@ -394,19 +394,20 @@ pub unsafe extern "C" fn zal_rt_const(dst: *mut ZalValue, const_index: u32, ctx:
 pub unsafe extern "C" fn zal_rt_concat(ctx: *mut ZalCtx, n: u32) -> u32 {
     let c = &mut *ctx;
     let at = c.sp as usize - n as usize;
+    let slice = std::slice::from_raw_parts(c.stack.add(at), n as usize);
     let mut total = 0;
-    for k in at..c.sp as usize {
-        match &*c.stack.add(k) {
+    for v in slice {
+        match v {
             Value::Str(x) => total += x.len(),
             _ => return 2,
         }
     }
-    let mut out = String::with_capacity(total);
+    let out = crate::value::concat_str_values(slice, total);
     for k in at..c.sp as usize {
         let Value::Str(x) = c.stack.add(k).read() else { unreachable!() };
-        out.push_str(&x);
+        drop(x);
     }
-    c.stack.add(at).write(Value::Str(Rc::from(out)));
+    c.stack.add(at).write(Value::Str(out));
     c.sp = at as u64 + 1;
     0
 }
@@ -612,6 +613,26 @@ fn probe_layout() -> Option<DataLayout> {
         // Tuple shares the record representation.
         let t = Value::Tuple(Rc::from(vec![Value::Unit]));
         if *(&t as *const Value as *const u8) != TAG_TUPLE {
+            return None;
+        }
+        // Map: thin Rc at +8 with strong=1, weak=1.
+        let m = Value::Map(Rc::new(crate::value::ZMap::default()));
+        let mv = &m as *const Value as *const u8;
+        let ma = ptr_at(mv, 8);
+        if *mv != TAG_MAP || word(ma, 0) != 1 || word(ma, 8) != 1 {
+            return None;
+        }
+        // The raw refcount fast path in value.rs assumes the strong count at +0 and
+        // the weak count at +8 of every Rc it touches. A clone must raise exactly
+        // the first word to 2 and leave the second at 1, for each such tag.
+        let counts_ok = |v: &Value, ptr_off: usize| -> bool {
+            let a = ptr_at(v as *const Value as *const u8, ptr_off);
+            let c = v.clone();
+            let raised = word(a, 0) == 2 && word(a, 8) == 1;
+            drop(c);
+            raised && word(a, 0) == 1
+        };
+        if !(counts_ok(&list, 8) && counts_ok(&m, 8) && counts_ok(&rec, fat_ptr) && counts_ok(&s, fat_ptr) && counts_ok(&t, fat_ptr)) {
             return None;
         }
         let task = Value::Task(5);

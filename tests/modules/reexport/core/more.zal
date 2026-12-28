@@ -1,0 +1,19 @@
+module reexport.core.more
+
+pub type Pair<T> = { a: T, b: T }
+
+pub fn triple(x: Int) -> Int {
+    x * 3
+}
+
+pub fn pair<T>(a: T, b: T) -> Pair<T> {
+    Pair { a: a, b: b }
+}
+
+pub fn sum(p: Pair<Int>) -> Int {
+    p.a + p.b
+}
+
+fn hidden() -> Int {
+    0
+}

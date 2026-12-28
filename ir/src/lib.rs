@@ -344,6 +344,11 @@ pub struct Budget {
     /// IR v3: cost reported by host calls, in micro-units (1 USD = 1_000_000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_micros: Option<u64>,
+    /// IR v3 (ZAL 0.5): bytes allocated by data-sized operations (string
+    /// results, list and map growth), cumulative; an upper bound for the
+    /// memory a scope can hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_alloc_bytes: Option<u64>,
 }
 
 impl Op {
@@ -359,12 +364,12 @@ impl Op {
 impl Budget {
     /// True when a limit of IR v3 is set.
     pub fn is_v3(&self) -> bool {
-        self.max_steps.is_some() || self.max_retries.is_some() || self.max_tokens.is_some() || self.max_cost_micros.is_some()
+        self.max_steps.is_some() || self.max_retries.is_some() || self.max_tokens.is_some() || self.max_cost_micros.is_some() || self.max_alloc_bytes.is_some()
     }
 }
 
 /// Variants of the built-in enum `BudgetError`, in tag order (IR v3).
-pub const BUDGET_ERRORS: &[&str] = &["Timeout", "Steps", "ToolCalls", "Retries", "Tokens", "Cost"];
+pub const BUDGET_ERRORS: &[&str] = &["Timeout", "Steps", "ToolCalls", "Retries", "Tokens", "Cost", "Memory"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Function {

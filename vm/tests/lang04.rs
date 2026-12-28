@@ -339,6 +339,7 @@ fn code(e: BudgetError) -> Int {
         BudgetError.Retries => -4,
         BudgetError.Tokens => -5,
         BudgetError.Cost => -6,
+        BudgetError.Memory => -7,
     }
 }
 fn spin(n: Int) -> Int {
@@ -711,17 +712,65 @@ workflow w() -> Int requires tool.ask budget { max_tool_calls: 2 } {
 }";
     let p = compile(src);
     let store = InMemoryJournalStore::new();
+    // Set a wide host cap so `metered` is true and checkpoints journal usage;
+    // the program's own `max_tool_calls: 2` must still ignore `calls_replayed`.
+    let broker = || {
+        let mut b = grants(&["tool.ask"]);
+        b.caps.max_tool_calls = Some(100);
+        b
+    };
 
-    let mut vm1 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), grants(&["tool.ask"]));
+    let mut vm1 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), broker());
     vm1.set_journal("r", Box::new(store.clone())).unwrap();
     assert_eq!(vm1.run("w", vec![]).unwrap_err().msg, "budget exceeded: more than 2 tool calls");
     assert_eq!(vm1.host.log.len(), 2);
 
-    let mut vm2 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), grants(&["tool.ask"]));
+    let mut vm2 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), broker());
     vm2.set_journal("r", Box::new(store)).unwrap();
     assert_eq!(int(&vm2.run("w", vec![]).unwrap()), 18);
     assert_eq!(vm2.stats.replayed, 2);
     assert_eq!(vm2.host.log.len(), 1, "only checkpoint s3 ran in the resumed process");
+}
+
+#[test]
+fn reset_run_cancels_old_calls_before_early_refusal() {
+    struct CancelHost {
+        inner: MockHost,
+        cancelled: Vec<u64>,
+    }
+    impl zal_vm::Host for CancelHost {
+        fn call(&mut self, id: u64, ext: &zal_ir::Extern, args: Vec<Value>, prog: &zal_ir::Program) -> zal_vm::Reply {
+            self.inner.call(id, ext, args, prog)
+        }
+        fn poll(&mut self, until: Option<std::time::Instant>, prog: &zal_ir::Program) -> Vec<(u64, Result<Value, String>)> {
+            self.inner.poll(until, prog)
+        }
+        fn cancel(&mut self, id: u64) {
+            self.cancelled.push(id);
+            self.inner.cancel(id);
+        }
+    }
+    let src = r#"module t
+extern tool hang(n: Int) -> Int
+workflow bad() -> Int requires tool.hang {
+    let (a, b) = parallel { hang(1), { sleep(1ms) 1 / (len("") * 1) } }
+    a + b
+}"#;
+    let p = compile(src);
+    let mut inner = MockHost::default();
+    inner.tools.insert("hang".into(), MockTool { latency: Duration::from_secs(600), echo: true, ..Default::default() });
+    let mut b = grants(&["tool.hang"]);
+    b.caps.max_parallel = Some(4);
+    let mut vm = Vm::new(&p, CancelHost { inner, cancelled: vec![] }, b);
+    assert!(vm.run("bad", vec![]).is_err());
+    assert!(vm.host.cancelled.is_empty(), "old call stays open until the next run");
+
+    // Next run is refused early by `max_parallel: 0` (since `bad` has effects),
+    // yet `reset_run` cancels the previous run's pending call before trapping.
+    vm.broker.caps.max_parallel = Some(0);
+    let err = vm.run("bad", vec![]).unwrap_err();
+    assert!(err.msg.contains("`max_parallel` is 0"), "{}", err.msg);
+    assert_eq!(vm.host.cancelled.len(), 1, "early refusal must cancel old in-flight calls");
 }
 
 #[test]
@@ -790,7 +839,8 @@ fn budget_diagnostics() {
         ("module t\nworkflow w() -> Int budget { max_steps: 10 } { match budget(max_steps: 20) { 1 } { Ok(v) => v, Err(_) => 0 } }", "exceeds the enclosing budget `max_steps: 10`"),
         ("module t\nfn f() -> Int { match budget(max_tokens: -5) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal, got -5"),
         ("module t\nfn f() -> Int { match budget(max_tokens: 0) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal, got 0"),
-        ("module t\nfn f() -> Int { match budget(max_parallel: 2) { 1 } { Ok(v) => v, Err(_) => 0 } }", "only allowed on a workflow"),
+        ("module t\nworkflow w() -> Int budget { max_parallel: 2 } { match budget(max_parallel: 4) { 1 } { Ok(v) => v, Err(_) => 0 } }", "inner budget `max_parallel: 4` exceeds the enclosing budget `max_parallel: 2`"),
+        ("module t\nfn f() -> Int { match budget(max_parallel: 0) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal"),
         ("module t\nfn f() -> Int { match budget(max_cost: 2) { 1 } { Ok(v) => v, Err(_) => 0 } }", "unknown budget key `max_cost`"),
         ("module t\nfn f(n: Int) -> Int { match budget(max_tokens: n) { 1 } { Ok(v) => v, Err(_) => 0 } }", "needs a positive literal"),
     ];
@@ -856,6 +906,136 @@ workflow w() -> Int requires tool.ask, tool.ping {
     assert_eq!(vm.host.log, ["ping", "ask"], "replayed steps did not run again");
 }
 
+// ------------------------------------------------- bounds (ZAL 0.5)
+
+const BOUNDED: &str = r#"
+module t
+fn contains<T: Eq>(xs: List<T>, x: T) -> Bool {
+    let mut found = false
+    for y in xs { if y == x { found = true } }
+    found
+}
+fn max_of<T: Ord>(xs: List<T>, init: T) -> T {
+    let mut m = init
+    for y in xs { if y > m { m = y } }
+    m
+}
+fn label<T: Show>(x: T) -> Str { "v=" + str(x) }
+fn same_list<T: Eq>(a: List<T>, b: List<T>) -> Bool { a == b }
+fn index_of<T: Ord>(xs: List<T>, x: T) -> Int {
+    if contains(xs, x) { 1 } else { 0 }
+}
+fn main() -> Int {
+    let mut n = 0
+    if contains([1, 2, 3], 2) { n = n + 1 }
+    if !contains(["a", "b"], "c") { n = n + 10 }
+    n = n + max_of([4, 9, 2], 0) * 100
+    if max_of(["x", "z", "y"], "a") == "z" { n = n + 1000 }
+    if label(7) == "v=7" { n = n + 10000 }
+    if same_list([[1], [2]], [[1], [2]]) { n = n + 100000 }
+    n + index_of([1, 2], 2) * 1000000
+}
+"#;
+
+#[test]
+fn bounded_type_parameters_compare_order_and_print() {
+    assert_eq!(run_int(BOUNDED, "main", vec![], MockHost::default(), &[]), 1_111_911);
+}
+
+#[test]
+fn bound_diagnostics_have_codes_and_fix_hints() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("module t\nfn lt<T: Eq>(a: T, b: T) -> Bool { a < b }", "needs the bound `Ord`", "<T: Ord>"),
+        ("module t\nfn eq<T: Show>(a: T, b: T) -> Bool { a == b }", "needs the bound `Eq`", "<T: Eq>"),
+        ("module t\nfn f<T: Hash>(a: T) -> T { a }", "unknown bound `Hash`", "Eq, Ord, Show"),
+        ("module t\nfn m<T: Ord>(a: T, b: T) -> Bool { a < b }\nfn f() -> Bool { m([1], [2]) }", "does not meet the bound `T: Ord`", "a type that meets `Ord`"),
+        ("module t\nfn e<T: Eq>(a: T, b: T) -> Bool { a == b }\nfn f() -> Bool { e(|x: Int| x, |x: Int| x) }", "does not meet the bound `T: Eq`", "meets `Eq`"),
+        ("module t\nfn e<T: Eq>(a: T, b: T) -> Bool { a == b }\nfn g<U>(a: U) -> Bool { e(a, a) }", "does not meet the bound `T: Eq`", "<U: Eq>"),
+    ];
+    for (src, msg, fix) in cases {
+        let m = zal_compiler::parse_source(src, "t.zal").unwrap();
+        let err = compile_err(src);
+        assert!(err.contains(msg), "{src}\n  want: {msg}\n  got:  {err}");
+        let first = err.split(" | ").next().unwrap();
+        let d = zal_compiler::Diag { file: "t.zal".into(), line: 1, col: 0, msg: first.into() };
+        assert_eq!(zal_compiler::hints::code(&d.msg), "generic", "{}", d.msg);
+        let hint = zal_compiler::hints::hint(&d, &[m]).unwrap_or_default();
+        assert!(hint.contains(fix), "{src}\n  hint: {hint}");
+    }
+}
+
+#[test]
+fn bounds_keep_secrets_sealed() {
+    let src = "module t\nextern secret k() -> Secret<Str>\nfn e<T: Eq>(a: T, b: T) -> Bool { a == b }\ntask f() -> Bool requires secret.k { let x = k()\n e(x, x) }";
+    let err = compile_err(src);
+    assert!(err.contains("does not meet the bound `T: Eq`") || err.contains("secret"), "{err}");
+    let src = "module t\nextern secret k() -> Secret<Str>\nfn s<T: Show>(a: T) -> Str { str(a) }\ntask f() -> Str requires secret.k { s(k()) }";
+    let err = compile_err(src);
+    assert!(err.contains("bound `T: Show`") || err.contains("secret"), "{err}");
+}
+
+#[test]
+fn bounds_only_on_functions_and_formatted() {
+    let err = zal_compiler::parse_source("module t\nstruct Box<T: Eq> { v: T }", "t.zal").map(|_| ()).unwrap_err();
+    assert!(format!("{err:?}").contains("bounds belong on the functions"), "{err:?}");
+    let src = "module t\n\nfn m<T: Ord + Show, U>(a: T, b: U) -> T {\n    a\n}\n";
+    let out = zal_compiler::fmt::format_source(src, "t.zal").unwrap();
+    assert!(out.contains("fn m<T: Ord + Show, U>("), "{out}");
+}
+
+// ------------------------------------------------ re-exports (ZAL 0.5)
+
+#[test]
+fn reexported_members_run_like_their_source() {
+    // CARGO_MANIFEST_DIR is vm/ here and backends/cranelift/ when included there.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let main = [base.join("../tests/modules/reexport/main.zal"), base.join("../../tests/modules/reexport/main.zal")].into_iter().find(|p| p.exists()).expect("fixture");
+    let p = zal_compiler::compile_file(&main, &[main.parent().unwrap().to_path_buf()]).unwrap_or_else(|ds| panic!("{}", ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")));
+    let mut vm = Vm::new(&p, MockHost::default(), grants(&[]));
+    assert_eq!(int(&vm.run("total", vec![Value::Int(1)]).unwrap()), 14);
+}
+
+// ------------------------------------- max_parallel per budget scope (ZAL 0.5)
+
+const SCOPED_PARALLEL: &str = r#"
+module t
+extern tool slow(x: Int) -> Int
+task three() -> Int requires tool.slow {
+    let (a, b, c) = parallel { slow(1), slow(1), slow(1) }
+    a + b + c
+}
+task narrow() -> Int requires tool.slow {
+    match budget(max_parallel: 1) { three() } { Ok(v) => v, Err(_) => 0 - 1 }
+}
+task side_by_side() -> Int requires tool.slow {
+    let (a, b) = parallel { narrow(), three() }
+    a + b
+}
+"#;
+
+fn slow_host() -> MockHost {
+    mock(&[("slow", MockTool { echo: true, latency: Duration::from_millis(20), ..Default::default() })])
+}
+
+#[test]
+fn max_parallel_in_a_budget_scope_serializes_its_calls() {
+    let p = compile(SCOPED_PARALLEL);
+    let mut vm = Vm::new(&p, slow_host(), grants(&["tool.slow"]));
+    assert_eq!(int(&vm.run("narrow", vec![]).unwrap()), 3);
+    assert_eq!(vm.stats.max_inflight, 1, "the scope allows one call in flight");
+    assert!(vm.stats.deferred >= 2);
+}
+
+#[test]
+fn a_full_scope_does_not_block_calls_outside_it() {
+    let p = compile(SCOPED_PARALLEL);
+    let mut vm = Vm::new(&p, slow_host(), grants(&["tool.slow"]));
+    assert_eq!(int(&vm.run("side_by_side", vec![]).unwrap()), 6);
+    // One call of the narrow scope plus the three unrestricted ones.
+    assert_eq!(vm.stats.max_inflight, 4);
+    assert_eq!(vm.stats.host_calls, 6);
+}
+
 #[test]
 fn spawned_and_parallel_work_is_charged_to_the_scope() {
     // Regression (0.4 on Cranelift): a fiber spawned by native code did not
@@ -897,6 +1077,103 @@ task fan_calls() -> Int requires tool.ask {
     assert_eq!(int(&vm.run("fan", vec![]).unwrap()), -4, "3 x 40 tokens > 100");
     let mut vm = Vm::new(&p, budget_host(), grants(&["tool.ask"]));
     assert_eq!(int(&vm.run("fan_calls", vec![]).unwrap()), -2, "3 calls > 2");
+}
+
+// ---------------------------------------------------------------- memory budget (0.5)
+
+const MEMORY: &str = r#"
+module t
+fn grow(n: Int) -> Int {
+    let mut s = "x"
+    let mut i = 0
+    while i < n {
+        s = s + s
+        i = i + 1
+    }
+    len(s)
+}
+fn fill(n: Int) -> Int {
+    let mut xs: List<Int> = []
+    for i in range(n) {
+        xs = push(xs, i)
+    }
+    len(xs)
+}
+fn tag(e: BudgetError) -> Int {
+    match e {
+        BudgetError.Memory => -7,
+        _ => -9,
+    }
+}
+fn doubling(n: Int) -> Int {
+    match budget(max_alloc_bytes: 100_000) { grow(n) } {
+        Ok(v) => v,
+        Err(e) => tag(e),
+    }
+}
+fn listing(n: Int) -> Int {
+    match budget(max_alloc_bytes: 100_000) { fill(n) } {
+        Ok(v) => v,
+        Err(e) => tag(e),
+    }
+}
+fn nested(n: Int) -> Int {
+    let outer = budget(max_alloc_bytes: 1_000_000) {
+        let inner = budget(max_alloc_bytes: 1_000) { grow(n) }
+        match inner {
+            Ok(v) => v,
+            Err(e) => tag(e) * 10,
+        }
+    }
+    match outer {
+        Ok(v) => v,
+        Err(e) => tag(e),
+    }
+}
+"#;
+
+#[test]
+fn a_memory_budget_stops_a_doubling_string() {
+    let p = compile(MEMORY);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("doubling", vec![Value::Int(10)]).unwrap()), 1024, "1 KiB fits");
+    // 16 MiB: the scope fails before allocating past its limit.
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("doubling", vec![Value::Int(24)]).unwrap()), -7);
+}
+
+#[test]
+fn a_memory_budget_counts_list_growth() {
+    let p = compile(MEMORY);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("listing", vec![Value::Int(100)]).unwrap()), 100);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("listing", vec![Value::Int(100_000)]).unwrap()), -7);
+}
+
+#[test]
+fn an_inner_memory_budget_fails_only_its_scope() {
+    let p = compile(MEMORY);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("nested", vec![Value::Int(12)]).unwrap()), -70);
+}
+
+#[test]
+fn memory_budget_keys_are_checked() {
+    let e = compile_err("module t\nfn f() -> Int {\n    match budget(max_alloc_bytes: 0) { 1 } {\n        Ok(v) => v,\n        Err(_) => 0,\n    }\n}\n");
+    assert!(e.contains("max_alloc_bytes"), "{e}");
+    let e = compile_err("module t\nfn f() -> Int {\n    let r = budget(max_alloc_bytes: 100) {\n        let q = budget(max_alloc_bytes: 200) { 1 }\n        match q {\n            Ok(v) => v,\n            Err(_) => 0,\n        }\n    }\n    match r {\n        Ok(v) => v,\n        Err(_) => 0,\n    }\n}\n");
+    assert!(e.contains("can only narrow"), "{e}");
+}
+
+#[test]
+fn a_run_level_memory_cap_traps_the_run() {
+    let p = compile(MEMORY);
+    let mut b = grants(&[]);
+    b.caps.max_alloc_bytes = Some(10_000);
+    let mut vm = Vm::new(&p, mock(&[]), b);
+    let e = vm.run("grow", vec![Value::Int(24)]).unwrap_err();
+    assert!(e.msg.contains("allocated bytes"), "{}", e.msg);
 }
 
 #[test]

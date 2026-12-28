@@ -132,8 +132,12 @@ impl<'a> Parser<'a> {
         let mut imports = Vec::new();
         let mut uses: Vec<Use> = Vec::new();
         let mut items = Vec::new();
-        while self.is_kw("import") {
+        while self.is_kw("import") || (self.ident_at(0, "pub") && matches!(self.peek_at(1), Tok::Kw("import"))) {
             let line = self.line();
+            let public = self.ident_at(0, "pub");
+            if public {
+                self.bump();
+            }
             self.bump();
             if let Tok::Str(path) = self.peek().clone() {
                 let col = self.col();
@@ -156,7 +160,10 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_sym("}")?;
                 }
-                let u = Use { path, alias, names, line, col };
+                if public && names.is_empty() {
+                    return Err(Diag { file: self.file.clone(), line, col, msg: format!("a re-export lists the names it passes on: `pub import \"{path}\" {{ a, B }}`") });
+                }
+                let u = Use { path, alias, names, line, col, public };
                 let a = u.alias_name();
                 if !a.starts_with(|c: char| c.is_alphabetic() || c == '_') || !a.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     return Err(Diag { file: self.file.clone(), line, col, msg: format!("import `{}` needs `as <name>`: `{a}` is not a valid alias", u.path) });
@@ -166,6 +173,9 @@ impl<'a> Parser<'a> {
                 }
                 uses.push(u);
             } else {
+                if public {
+                    return self.err("only path imports can be re-exported: `pub import \"lib/x.zal\" { a, B }`");
+                }
                 imports.push((self.dotted()?, line));
             }
         }
@@ -258,12 +268,13 @@ impl<'a> Parser<'a> {
                     _ => FuncKind::Workflow,
                 };
                 let name = self.ident()?;
-                let tparams = self.tparams()?;
+                let (tparams, bounds) = self.bounded_tparams()?;
                 let params = self.params()?;
                 let ret = if self.eat_sym("->") { Some(self.ty()?) } else { None };
                 let mut item = self.func_rest(kind, name, params, ret, line)?;
                 if let Item::Func(f) = &mut item {
                     f.tparams = tparams;
+                    f.bounds = bounds;
                 }
                 Ok(item)
             }
@@ -331,27 +342,50 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
-        Ok(Item::Func(FuncDecl { kind, name, tparams: vec![], params, ret, requires, budget, body, line, public: false }))
+        Ok(Item::Func(FuncDecl { kind, name, tparams: vec![], bounds: vec![], params, ret, requires, budget, body, line, public: false }))
     }
 
-    /// Optional type parameters after a declaration name: `<T, U>`.
+    /// Optional type parameters of a record or enum: `<T, U>` (no bounds:
+    /// a type stores values, only functions inspect them).
     fn tparams(&mut self) -> PResult<Vec<String>> {
-        let mut out = Vec::new();
+        let (names, bounds) = self.bounded_tparams()?;
+        if let Some((n, b)) = names.iter().zip(&bounds).find(|(_, b)| !b.is_empty()) {
+            return self.err(format!("bound `{n}: {}` on a type declaration: bounds belong on the functions that compare or print values; declare the type as `<{n}>`", b.join(" + ")));
+        }
+        Ok(names)
+    }
+
+    /// Optional type parameters with bounds: `<T: Eq + Show, U>` (ZAL 0.5).
+    fn bounded_tparams(&mut self) -> PResult<(Vec<String>, Vec<Vec<String>>)> {
+        let (mut out, mut bounds) = (Vec::new(), Vec::new());
         if !self.eat_sym("<") {
-            return Ok(out);
+            return Ok((out, bounds));
         }
         loop {
             let n = self.ident()?;
             if out.contains(&n) {
                 return self.err(format!("type parameter `{n}` is declared twice"));
             }
+            let mut b: Vec<String> = Vec::new();
+            if self.eat_sym(":") {
+                loop {
+                    let x = self.ident()?;
+                    if !b.contains(&x) {
+                        b.push(x);
+                    }
+                    if !self.eat_sym("+") {
+                        break;
+                    }
+                }
+            }
             out.push(n);
+            bounds.push(b);
             if !self.eat_sym(",") {
                 break;
             }
         }
         self.expect_sym(">")?;
-        Ok(out)
+        Ok((out, bounds))
     }
 
     /// `kind.name` or `kind.*` (an effect in `requires` or a function type).

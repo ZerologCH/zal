@@ -102,7 +102,7 @@ fn compile(body: &str) -> Program {
 fn vm(p: &Program, host: Fixed, native: bool) -> Vm<'_, Fixed, PolicyBroker> {
     let mut vm = Vm::new(p, host, PolicyBroker::new(vec!["tool.*".into()]));
     if native {
-        vm.set_native(fake::table(p));
+        unsafe { vm.set_native(fake::table(p)) };
     }
     vm
 }

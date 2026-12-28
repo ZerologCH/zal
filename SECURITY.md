@@ -15,8 +15,8 @@
    testable and replayable.
 6. **No shared mutable state between fibers** by construction (§7 of SPEC).
 7. **Resource limits.** Budgets bound wall time, in-flight host calls, call
-   count and (0.4) steps, retries, tokens and cost, with the gaps listed under
-   "Known limits"; call depth is capped at
+   count, (0.4) steps, retries, tokens and cost, and (0.5) memory allocation,
+   with the gaps listed under "Known limits"; call depth is capped at
    10 000 frames; integer overflow traps. Time limits are checked at least every
    512 loop steps or calls and every 64 scheduler turns; a single built-in or a
    synchronous host call is not interrupted. Hosts can add their own limits:
@@ -43,19 +43,22 @@
    there (SPEC §11.1). Protect journal directories like any other state: they
    contain tool results.
 
-10. **Generics and closures (since 0.4).** A generic body is checked with
-    its type parameters abstract: no operator, comparison, pattern, field or
-    text conversion applies to a value of a type parameter, so generic code
-    cannot reveal a `Secret<T>` it is handed; every instance is then checked
-    again with concrete types. Instances of generic records and enums may not
-    hold secrets or function values. A closure may capture a secret, so
-    function values are opaque like secrets (no text conversion, comparison,
-    record field, extern/workflow boundary or checkpoint result). Function
-    types carry their effects (`task(..) requires(..)`); a closure can only
-    use the effects of its type and calling it needs them, so effects cannot
-    hide in closures. Closures compile to enums plus static dispatch
-    functions: the IR keeps static call targets, and the verifier's effect
-    proof covers closures like every other call.
+10. **Generics and closures (since 0.4; bounds since 0.5).** A generic body is
+    checked with its type parameters abstract: only operations permitted by
+    declared bounds (`Eq`, `Ord`, `Show`) apply to a value of a type parameter
+    (unbounded parameters allow no operator, comparison, pattern, field or text
+    conversion). `Secret<T>` and function values meet no bound (`Eq`, `Ord`,
+    `Show`), so generic code cannot compare, print or reveal a `Secret<T>` it
+    is handed; every instance is then checked again with concrete types.
+    Instances of generic records and enums may not hold secrets or function
+    values. A closure may capture a secret, so function values are opaque like
+    secrets (no text conversion, comparison, record field, extern/workflow
+    boundary or checkpoint result). Function types carry their effects
+    (`task(..) requires(..)`); a closure can only use the effects of its type
+    and calling it needs them, so effects cannot hide in closures. Closures
+    compile to enums plus static dispatch functions: the IR keeps static call
+    targets, and the verifier's effect proof covers closures like every other
+    call.
 11. **Budgets (since 0.4).** Nested `budget(..)` scopes can only narrow: usage
     is charged to every enclosing scope and the workflow budget, and a
     statically wider inner literal is a compile error. Token and cost usage
@@ -90,7 +93,8 @@
   built-in does. Always set a time limit as well.
 - **The frozen `zal native` reference backend reads only `timeout_ms`,
   `max_parallel` and `max_tool_calls` from policy caps**; it ignores
-  `max_steps`, `max_retries`, `max_tokens` and `max_cost_micros`.
+  `max_steps`, `max_retries`, `max_tokens`, `max_cost_micros` and
+  `max_alloc_bytes`.
 - **Very large declarations and functions can take minutes to compile**, most of
   all with Cranelift. No budget covers compiling. Limit its time and memory from
   outside for source and IR files you do not trust.
@@ -99,26 +103,35 @@
 
 ## Unsafe code
 
-The language core and tooling forbid `unsafe` at the crate root.
+The language core and tooling forbid `unsafe` at the crate root unless they
+install JIT tables or interface with C/allocators.
 Crates that need it for machine code, an allocator or C FFI deny it at the
 crate root (`#![deny(unsafe_code)]`) and allow it only on the items listed
 here; the compiler enforces that no other code uses `unsafe`. The conditions
 are documented at the main entry points, not at every single site. Counted as
-`unsafe { }` blocks, `unsafe fn`, `unsafe impl` and `unsafe extern` in `src/`
-(tests excluded), as of 0.4.2.
+`unsafe { }` blocks, `unsafe fn` definitions and pointer types, `unsafe impl`
+and `unsafe extern` in `src/` (tests excluded), as of 0.5.0.
 
 | Crate | Root attribute | Sites | Where and why |
 |---|---|---|---|
-| `zal-ir`, `zal-compiler`, `zal-cli`, `zal-lsp`, `zal-prof` | `forbid` | 0 | — |
-| `zal-vm` | `deny` | 72 | `native.rs` (34) and `rt.rs` (22): the `extern "C"` runtime ABI that Cranelift code calls (raw context, operand stack pointer); `lib.rs` (10): unchecked operand-stack access in the interpreter loop after IR verification (`exec_loop`), moving values between fiber stacks (`spawn_from`, `take_top`) and the native dispatcher entry points (`exec_mixed*`, `op_entry`, `sched_op`, `tick_entry`); `alloc.rs` (5): the size-class `GlobalAlloc`; `value.rs` (1): moving stack values into one `Rc<[Value]>` |
+| `zal-ir`, `zal-compiler`, `zal-lsp`, `zal-prof` | `forbid` | 0 | — |
+| `zal-cli` | `deny` (`lib.rs`: `forbid`) | 3 | `main.rs` (3): installing JIT-compiled function tables via `unsafe fn Vm::set_native` |
+| `zal-vm` | `deny` | 155 | `native.rs` (34) and `rt.rs` (22): the `extern "C"` runtime ABI that Cranelift code calls (raw context, operand stack pointer) and the layout probe; `lib.rs` (79): `unsafe fn set_native`, the interpreter loop on raw stack pointers after IR verification (`exec_loop`), moving values between fiber stacks (`spawn_from`) and the native dispatcher (`exec_mixed*`, `op_entry`, `sched_op`, `tick_entry`); `alloc.rs` (5): the size-class `GlobalAlloc`; `value.rs` (15): the reference-count fast path for clone and drop, and string building in one allocation |
 | `zal-backend-cranelift` | `deny` | 3 | calling JIT-compiled function pointers, freeing JIT memory, reading a JIT-owned constant at code generation |
-| `zal-backend-x64` (frozen at 0.1) | — | 10 | own W^X JIT memory (`mmap`/`mprotect`) and function pointers; its `unsafe` is unchanged since 0.1 |
+| `zal-backend-x64` (frozen at 0.1) | — | 9 | own W^X JIT memory (`mmap`/`mprotect`) and function pointers; its `unsafe` is unchanged since 0.1 |
 | `zal-rt` (frozen reference backend) | `deny` | 8 | size-class `GlobalAlloc` (5), string concatenation into one uninitialised `Rc<str>` (2), the executor's no-op waker (1) |
-| `zal-aot` | `deny` | 2 | C `main` entry point of AOT executables and reading the linked IR/code table |
+| `zal-aot` | `deny` | 5 | `unsafe fn run`, installing linked native table via `Vm::set_native`, reading linked IR/table symbols, and C `main` entry point of AOT executables |
 
-The 0.4 features (generics, closures, nested and token/cost budgets) added no
-`unsafe`: generics and closures are compile-time transformations, budgets are
-safe code in `vm/src/budget.rs` and the scheduler.
+The 0.4 features (generics, closures, nested and token/cost budgets) and 0.5
+language features (bounds, re-exports, per-scope `max_parallel`, memory
+budgets, LSP rename) added no `unsafe` to the compiler or IR.
+
+The 0.5 interpreter works on raw stack pointers, so memory safety rests on
+`Program::verify`. In debug builds the interpreter loop checks every op's stack
+effect and locals a second time (`debug_check_op`), and the IR fuzz test runs
+mutated programs through it. Ops that native code runs through the runtime ABI
+do not pass this check. `tools/miri.sh` runs the VM tests under Miri with
+strict provenance and says what that does not cover.
 
 ## Advisories
 

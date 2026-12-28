@@ -12,13 +12,13 @@
 #   -f REGEX    only cases whose "program entry" line matches REGEX
 #   --rebuild   ignore the native build cache
 #
-# Needs: cargo (env CARGO, default the build-redirect shim ~/.local/zl-shims/cargo), python3. Cases are in cases.tsv,
+# Needs: cargo (env CARGO, default `cargo`), python3. Cases are in cases.tsv,
 # programs in progs/, mock hosts in mocks/, capability policies in policies/.
 # Output: PASS/FAIL table on stdout, details in out/failures.md, out/results.tsv.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-export CARGO=${CARGO:-$HOME/.local/zl-shims/cargo}
+export CARGO=${CARGO:-cargo}
 JOBS=3; FILTER=""; REBUILD=0; MODE=rust
 while [ $# -gt 0 ]; do
   case "$1" in

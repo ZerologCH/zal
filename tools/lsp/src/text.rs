@@ -150,3 +150,29 @@ mod tests {
         assert_eq!(uri_to_path(&path_to_uri(&p)).unwrap(), p);
     }
 }
+
+/// Is char `ci` of `line` code, not inside a `//` comment or a string literal?
+pub fn in_code(line: &str, ci: usize) -> bool {
+    let mut in_str = false;
+    let mut esc = false;
+    let cs: Vec<char> = line.chars().collect();
+    for (i, &c) in cs.iter().enumerate() {
+        if i == ci {
+            return !in_str;
+        }
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '/' && cs.get(i + 1) == Some(&'/') {
+            return false;
+        }
+    }
+    !in_str
+}

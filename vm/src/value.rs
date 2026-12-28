@@ -464,18 +464,277 @@ pub(crate) fn rc_slice_each(mut xs: Rc<[Value]>, mut f: impl FnMut(Value)) {
     }
 }
 
+/// Bitmask of tags with no heap ownership: Unit(0), Int(1), Bool(2), Dur(4), Task(10).
+const PLAIN_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 10);
+
+/// Bitmask of owned tags whose `RcBox` pointer sits at value offset +8 with
+/// `strong: usize` at `*(rc + 0)`: Str(3), List(5), Map(6), Tuple(7), Record(8).
+/// Only used when `init_fast_rc_layout()` verified this exact layout in-process.
+const SIMPLE_RC_MASK: u32 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+
+static FAST_RC_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Probe and cache whether the in-process `Value`/`Rc` layout matches
+/// `SIMPLE_RC_MASK`. Called once from `Vm::new` so hot clone/drop helpers only
+/// need a single relaxed load (no `OnceLock::get_or_init` branch).
+pub(crate) fn init_fast_rc_layout() {
+    if !FAST_RC_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::native::data_layout().is_some_and(|l| l.fat_ptr == 8)
+    {
+        FAST_RC_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn fast_rc_layout() -> bool {
+    FAST_RC_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when `*v` holds a plain (non-owning) value tag.
+///
+/// # Safety
+/// `v` must point to an initialised `Value`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn is_plain_ptr(v: *const Value) -> bool {
+    let tag = *(v as *const u8);
+    ((PLAIN_MASK >> (tag as u32)) & 1) != 0
+}
+
+/// Clone `*src` directly into uninitialised `*dst`. Plain tags copy raw bytes
+/// inline; owned tags bump refcounts out of line without an intermediate copy.
+///
+/// # Safety
+/// `src` is a live `Value`; `dst` is writable uninitialised memory not aliasing `src`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn clone_into(dst: *mut Value, src: *const Value) {
+    if is_plain_ptr(src) {
+        std::ptr::copy_nonoverlapping(src, dst, 1);
+    } else {
+        clone_owned_into(dst, src);
+    }
+}
+
+/// # Safety
+/// Same as `clone_into`; `*src` must be an owned variant.
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn clone_owned_into(dst: *mut Value, src: *const Value) {
+    let tag = *(src as *const u8);
+    if ((SIMPLE_RC_MASK >> (tag as u32)) & 1) != 0 && fast_rc_layout() {
+        // SAFETY: `fast_rc_layout()` verified that Str/List/Map/Tuple/Record
+        // store their `RcBox` pointer at +8 with `strong: usize` at offset 0.
+        let rc = ((src as *const u8).add(8) as *const *mut usize).read();
+        let c = *rc;
+        if c == usize::MAX {
+            std::process::abort();
+        }
+        *rc = c + 1;
+        std::ptr::copy_nonoverlapping(src, dst, 1);
+        return;
+    }
+    let v = match &*src {
+        Value::Str(s) => Value::Str(Rc::clone(s)),
+        Value::List(l) => Value::List(Rc::clone(l)),
+        Value::Record(r) => Value::Record(Rc::clone(r)),
+        Value::Map(m) => Value::Map(Rc::clone(m)),
+        Value::Tuple(t) => Value::Tuple(Rc::clone(t)),
+        Value::Variant(tag, p) => Value::Variant(*tag, p.clone()),
+        Value::Secret(s) => Value::Secret(Rc::clone(s)),
+        _ => unreachable!(),
+    };
+    dst.write(v);
+}
+
+/// Clone `*src` by value, copying plain tags inline.
+///
+/// # Safety
+/// `src` points to a live `Value`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn clone_fast(src: *const Value) -> Value {
+    if is_plain_ptr(src) {
+        src.read()
+    } else {
+        clone_owned(src)
+    }
+}
+
+/// # Safety
+/// `*src` must be an owned variant.
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn clone_owned(src: *const Value) -> Value {
+    let tag = *(src as *const u8);
+    if ((SIMPLE_RC_MASK >> (tag as u32)) & 1) != 0 && fast_rc_layout() {
+        let rc = ((src as *const u8).add(8) as *const *mut usize).read();
+        let c = *rc;
+        if c == usize::MAX {
+            std::process::abort();
+        }
+        *rc = c + 1;
+        return src.read();
+    }
+    match &*src {
+        Value::Str(s) => Value::Str(Rc::clone(s)),
+        Value::List(l) => Value::List(Rc::clone(l)),
+        Value::Record(r) => Value::Record(Rc::clone(r)),
+        Value::Map(m) => Value::Map(Rc::clone(m)),
+        Value::Tuple(t) => Value::Tuple(Rc::clone(t)),
+        Value::Variant(tag, p) => Value::Variant(*tag, p.clone()),
+        Value::Secret(s) => Value::Secret(Rc::clone(s)),
+        _ => unreachable!(),
+    }
+}
+
+/// Drop `*p` in place, skipping plain tags inline without calling `drop_glue`.
+///
+/// # Safety
+/// `p` points to a live `Value` that nothing else drops.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn drop_fast(p: *mut Value) {
+    if !is_plain_ptr(p) {
+        drop_owned(p);
+    }
+}
+
+/// # Safety
+/// `p` points to a live `Value`.
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) unsafe fn drop_owned(p: *mut Value) {
+    let tag = *(p as *const u8);
+    if ((SIMPLE_RC_MASK >> (tag as u32)) & 1) != 0 && fast_rc_layout() {
+        let rc = ((p as *const u8).add(8) as *const *mut usize).read();
+        let c = *rc;
+        if c > 1 {
+            *rc = c - 1;
+            return;
+        }
+    }
+    std::ptr::drop_in_place(p);
+}
+
+/// Overwrite live `*dst` with `v`, skipping `drop_glue` when `*dst` is plain.
+///
+/// # Safety
+/// `dst` points to a live `Value`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn assign_fast(dst: *mut Value, v: Value) {
+    if !is_plain_ptr(dst) {
+        drop_owned(dst);
+    }
+    dst.write(v);
+}
+
+/// Concatenate two strings directly into a single `Rc<str>` allocation.
+#[allow(unsafe_code)]
+#[inline]
+pub(crate) fn concat_str2(a: &str, b: &str) -> Rc<str> {
+    let total = a.len() + b.len();
+    let mut buf: Rc<[std::mem::MaybeUninit<u8>]> = Rc::new_uninit_slice(total);
+    // SAFETY: `buf` was just created and has strong count 1.
+    let dst = unsafe { Rc::get_mut(&mut buf).unwrap_unchecked() }.as_mut_ptr() as *mut u8;
+    // SAFETY: `a.len() + b.len() == total`; `dst` is a fresh non-overlapping buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+        let bytes: Rc<[u8]> = buf.assume_init();
+        Rc::from_raw(Rc::into_raw(bytes) as *const str)
+    }
+}
+
+/// Concatenate a slice of `Value::Str` elements directly into one `Rc<str>`.
+/// Caller has checked that every element is `Value::Str` and summed `total`.
+#[allow(unsafe_code)]
+#[inline]
+pub(crate) fn concat_str_values(parts: &[Value], total: usize) -> Rc<str> {
+    let mut buf: Rc<[std::mem::MaybeUninit<u8>]> = Rc::new_uninit_slice(total);
+    // SAFETY: `buf` was just created and has strong count 1.
+    let dst = unsafe { Rc::get_mut(&mut buf).unwrap_unchecked() }.as_mut_ptr() as *mut u8;
+    let mut at = 0;
+    for v in parts {
+        let Value::Str(s) = v else { unreachable!() };
+        // A wrong `total` from a caller must never write past the buffer.
+        assert!(s.len() <= total - at, "concat_str_values: total too small");
+        // SAFETY: checked above that `at + s.len() <= total`; `dst` is a fresh non-overlapping buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), dst.add(at), s.len());
+        }
+        at += s.len();
+    }
+    // Every byte must be initialised before `assume_init`.
+    assert_eq!(at, total, "concat_str_values: total too large");
+    // SAFETY: every byte was written from valid UTF-8 strings.
+    unsafe {
+        let bytes: Rc<[u8]> = buf.assume_init();
+        Rc::from_raw(Rc::into_raw(bytes) as *const str)
+    }
+}
+
+/// Format an `i64` directly into a single `Rc<str>` without an intermediate `String`.
+#[inline]
+pub(crate) fn int_to_rc_str(n: i64) -> Rc<str> {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let mut u = n.unsigned_abs();
+    if u == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while u != 0 {
+            i -= 1;
+            buf[i] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+        if n < 0 {
+            i -= 1;
+            buf[i] = b'-';
+        }
+    }
+    let s = std::str::from_utf8(&buf[i..]).expect("ascii digits");
+    Rc::from(s)
+}
+
 /// `push` with copy-on-write. A shared list is copied into a buffer that
 /// already has room for the new element (make_mut would copy with capacity =
 /// length and then reallocate on the push itself).
-#[inline]
+#[inline(always)]
 pub(crate) fn list_push(xs: &mut Rc<Vec<Value>>, x: Value) {
     if let Some(v) = Rc::get_mut(xs) {
         v.push(x);
         return;
     }
+    list_push_cow(xs, x);
+}
+
+#[cold]
+#[inline(never)]
+fn list_push_cow(xs: &mut Rc<Vec<Value>>, x: Value) {
     let mut v = Vec::with_capacity((xs.len() + 1).next_power_of_two().max(4));
     v.extend(xs.iter().cloned());
     v.push(x);
     *xs = Rc::new(v);
+}
+
+#[cold]
+#[inline(never)]
+fn rc_detach_cold<T: Clone>(rc: &mut Rc<T>) {
+    let _ = Rc::make_mut(rc);
+}
+
+/// Copy-on-write mutable access with the clone path outlined as cold so the
+/// unique-owner fast path stays inline without calling `Rc::make_mut`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) fn rc_mut<T: Clone>(rc: &mut Rc<T>) -> &mut T {
+    if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+        rc_detach_cold(rc);
+    }
+    // SAFETY: `rc_detach_cold` guarantees `strong_count == 1 && weak_count == 0`.
+    unsafe { Rc::get_mut(rc).unwrap_unchecked() }
 }
 

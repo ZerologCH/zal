@@ -1,0 +1,7 @@
+module reexport.core.math
+
+pub type Point = { x: Int, y: Int }
+
+pub fn double(x: Int) -> Int {
+    x * 2
+}

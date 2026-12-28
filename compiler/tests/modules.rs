@@ -139,3 +139,27 @@ fn agent_guide_examples_compile() {
     }
     assert!(files.len() >= 9, "{files:?}");
 }
+
+#[test]
+fn reexports_pass_members_on_through_chains() {
+    let main = repo().join("tests/modules/reexport/main.zal");
+    let p = compile(&main, &[main.parent().unwrap().to_path_buf()]);
+    // Re-exported members keep the mangled name of their source module.
+    for n in ["total", "reexport_core_math__double", "reexport_core_more__triple", "reexport_core_more__sum", "reexport_facade__quad"] {
+        assert!(p.function(n).is_some(), "missing function {n}");
+    }
+    assert!(p.records.iter().any(|r| r.name == "reexport_core_math__Point"), "Point is re-exported, not copied");
+    assert!(p.functions.iter().all(|f| !f.name.contains("facade__double")), "no wrapper function per re-export");
+}
+
+#[test]
+fn reexport_syntax_errors_and_fmt() {
+    let e = zal_compiler::parse_source("module t\npub import \"x.zal\"\n", "t.zal").unwrap_err();
+    assert!(e.msg.contains("a re-export lists the names it passes on"), "{e}");
+    let e = zal_compiler::parse_source("module t\npub import a.b\n", "t.zal").unwrap_err();
+    assert!(e.msg.contains("only path imports can be re-exported"), "{e}");
+    let src = "module t\n\npub import \"lib/x.zal\" as x { a, B }\nimport \"y.zal\"\n";
+    let out = zal_compiler::fmt::format_source(src, "t.zal").unwrap();
+    assert!(out.contains("pub import \"lib/x.zal\" as x { a, B }"), "{out}");
+    assert!(out.contains("\nimport \"y.zal\""), "{out}");
+}

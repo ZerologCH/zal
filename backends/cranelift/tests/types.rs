@@ -88,7 +88,7 @@ fn run(p: &Program, name: &str, args: Vec<Value>, native: bool) -> Result<Value,
     let mut vm = Vm::new(p, MockHost::default(), PolicyBroker::new(vec![]));
     vm.set_time_limit(Duration::from_millis(40));
     if let Some(c) = &code {
-        vm.set_native(c.table().to_vec());
+        unsafe { vm.set_native(c.table().to_vec()) };
     }
     let r = vm.run(name, args).map_err(|e| e.msg);
     drop(vm);

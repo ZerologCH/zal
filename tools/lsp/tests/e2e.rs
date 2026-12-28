@@ -352,3 +352,75 @@ fn generics_closures_and_budgets_in_the_editor() {
     assert!(out.contains("let g = |x: Int| -> Int { x + 1 }") && out.contains("budget(max_tokens: 5) { g(1) }"), "{out}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Apply LSP text edits (single-line ranges, UTF-16 = chars for ASCII).
+fn apply(text: &str, edits: &[Value]) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut es: Vec<&Value> = edits.iter().collect();
+    es.sort_by_key(|e| (std::cmp::Reverse(e["range"]["start"]["line"].as_u64().unwrap()), std::cmp::Reverse(e["range"]["start"]["character"].as_u64().unwrap())));
+    for e in es {
+        let l = e["range"]["start"]["line"].as_u64().unwrap() as usize;
+        let (s, t) = (e["range"]["start"]["character"].as_u64().unwrap() as usize, e["range"]["end"]["character"].as_u64().unwrap() as usize);
+        lines[l].replace_range(s..t, e["newText"].as_str().unwrap());
+    }
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn rename_across_modules_keeps_the_program_compiling() {
+    let dir = workspace("rename");
+    let lib = "module lib.math\n\npub type Point = { x: Int, y: Int }\n\npub fn add(a: Int, b: Int) -> Int {\n    a + b\n}\n\n// add is documented here\npub fn twice(p: Point) -> Int {\n    add(p.x, p.y) + add(p.x, p.y)\n}\n";
+    std::fs::write(dir.join("lib/math.zal"), lib).unwrap();
+    let main = dir.join("main.zal");
+    let main_uri = uri(&main);
+    let src = "module app\n\nimport \"lib/math.zal\" as math { add }\n\nfn add2(n: Int) -> Int {\n    let total = math.add(n, 2)\n    let msg = \"add\"\n    add(total, len(msg))\n}\n\nfn other(add_x: Int) -> Int {\n    add_x\n}\n";
+    std::fs::write(&main, src).unwrap();
+    let mut c = Client::start();
+    c.request("initialize", json!({"processId": null, "rootUri": uri(&dir), "capabilities": {}}));
+    c.notify("initialized", json!({}));
+    c.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "zal", "version": 1, "text": src}}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+
+    let (l, ch) = at(src, "math.add", "math.".len() + 1);
+    let prep = c.request("textDocument/prepareRename", pos(&main_uri, l, ch));
+    assert_eq!(prep["placeholder"], "add", "{prep}");
+    let mut p = pos(&main_uri, l, ch);
+    p["newName"] = json!("plus");
+    let we = c.request("textDocument/rename", p);
+    let changes = we["changes"].as_object().unwrap();
+    let lib_uri = uri(&dir.join("lib/math.zal"));
+    let main_new = apply(src, changes[&main_uri].as_array().unwrap());
+    let lib_new = apply(lib, changes[&lib_uri].as_array().unwrap());
+    // Declaration, both calls in lib; import list, qualified and bare call in main.
+    assert_eq!(changes[&lib_uri].as_array().unwrap().len(), 3, "{lib_new}");
+    assert_eq!(changes[&main_uri].as_array().unwrap().len(), 3, "{main_new}");
+    // Comments, strings and longer names stay.
+    assert!(lib_new.contains("// add is documented here"), "{lib_new}");
+    assert!(main_new.contains("\"add\"") && main_new.contains("add_x") && main_new.contains("fn add2"), "{main_new}");
+    std::fs::write(dir.join("lib/math.zal"), &lib_new).unwrap();
+    std::fs::write(&main, &main_new).unwrap();
+    zal_compiler::compile_file(&main, &[dir.clone()]).unwrap_or_else(|ds| panic!("{}\n{main_new}\n{lib_new}", ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n")));
+
+    // A local, a clash and a builtin.
+    let src2 = "module app\n\nfn f(n: Int) -> Int {\n    let total = n + 1\n    total * total\n}\n\nfn g() -> Int {\n    1\n}\n";
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": src2}]}));
+    assert!(c.diagnostics(&main_uri).is_empty());
+    let (l, ch) = at(src2, "total * total", 1);
+    let mut p = pos(&main_uri, l, ch);
+    p["newName"] = json!("sum");
+    let we = c.request("textDocument/rename", p);
+    let edits = we["changes"][&main_uri].as_array().unwrap();
+    assert_eq!(edits.len(), 3, "let + two uses");
+    let (l, ch) = at(src2, "fn f", 3);
+    let mut p = pos(&main_uri, l, ch);
+    p["newName"] = json!("g");
+    c.send(&json!({"jsonrpc": "2.0", "id": 900, "method": "textDocument/rename", "params": p}));
+    let r = loop {
+        let m = c.recv();
+        if m.get("id") == Some(&json!(900)) {
+            break m;
+        }
+    };
+    assert!(r["error"]["message"].as_str().unwrap_or("").contains("already declared"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

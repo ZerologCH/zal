@@ -671,17 +671,34 @@ fn fuzz_ir_verifier_guards_unchecked_execution() {
 
 #[test]
 fn verifier_bounds_the_operand_depth() {
+    // A dead branch of SplitTuple(65535) used to drive the verified depth to
+    // u32::MAX; "depth + 1" then wrapped to 0 where native calls reserve room.
+    let deep = |splits: usize| {
+        let mut p = compile("module t\nfn f() -> Int { 1 }");
+        let f = &mut p.functions[0];
+        let mut code = vec![zal_ir::Op::Unit];
+        code.extend(std::iter::repeat_n(zal_ir::Op::SplitTuple(65535), splits));
+        code.extend([zal_ir::Op::Unit, zal_ir::Op::Unit, zal_ir::Op::Ret]);
+        f.lines = vec![1; code.len()];
+        f.code = code;
+        p.verify()
+    };
+    assert!(deep(1).is_ok(), "one wide tuple is ordinary code");
+    for splits in [17, 65_538, 65_600] {
+        let e = deep(splits).unwrap_err();
+        assert!(e.contains("operand stack deeper than"), "{splits}: {e}");
+    }
+    // The exact edge.
     let pushes = |n: u32| {
         let mut p = compile("module t\nfn f() -> Int { 1 }");
         let f = &mut p.functions[0];
         f.code = vec![zal_ir::Op::Unit; n as usize];
         f.code.push(zal_ir::Op::Ret);
         f.lines = vec![1; f.code.len()];
-        p.verify()
+        p.verify().is_ok()
     };
-    assert!(pushes(zal_ir::MAX_OPERAND_DEPTH).is_ok());
-    let e = pushes(zal_ir::MAX_OPERAND_DEPTH + 1).unwrap_err();
-    assert!(e.contains("operand stack deeper than"), "{e}");
+    assert!(pushes(zal_ir::MAX_OPERAND_DEPTH));
+    assert!(!pushes(zal_ir::MAX_OPERAND_DEPTH + 1));
 }
 
 #[test]

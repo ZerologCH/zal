@@ -12,7 +12,7 @@ mod fake_vm {
     impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         pub fn new(p: &'p zal_ir::Program, host: H, broker: B) -> Self {
             let mut vm = zal_vm::Vm::new(p, host, broker);
-            vm.set_native(zal_vm::native::fake::table_mixed(p));
+            unsafe { vm.set_native(zal_vm::native::fake::table_mixed(p)) };
             Vm(vm)
         }
     }
@@ -50,7 +50,7 @@ fn native_path_runs_and_traps_like_the_interpreter() {
         for arg in [5, i64::MAX - 1] {
             let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
             if native {
-                vm.set_native(zal_vm::native::fake::table_mixed(&p));
+                unsafe { vm.set_native(zal_vm::native::fake::table_mixed(&p)) };
             }
             out.push(match vm.run("f", vec![zal_vm::Value::Int(arg)]) {
                 Ok(v) => v.to_string(),

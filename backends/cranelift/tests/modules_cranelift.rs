@@ -37,7 +37,7 @@ fn run_pure(p: &zal_ir::Program, cranelift: bool, entry: &str, args: Vec<Value>)
     let mut vm = zal_vm::Vm::new(p, MockHost::default(), PolicyBroker::new(vec![]));
     if let Some(c) = &code {
         assert!(c.table().iter().all(|f| f.is_some()), "every function has machine code");
-        vm.set_native(c.table().to_vec());
+        unsafe { vm.set_native(c.table().to_vec()) };
     }
     vm.run(entry, args).map(|v| v.to_string()).unwrap_or_else(|e| format!("error: {}", e.msg))
 }
@@ -80,7 +80,7 @@ fn crash_and_resume(cranelift: bool) -> (Trace, Trace) {
         }
         let mut vm = zal_vm::Vm::new(&p, host(if run == 0 { "/first" } else { "/resumed" }), broker);
         if let Some(c) = &code {
-            vm.set_native(c.table().to_vec());
+            unsafe { vm.set_native(c.table().to_vec()) };
         }
         vm.set_journal("mods", Box::new(store.clone())).unwrap();
         let result = vm.run("release", vec![str_val("app"), regions.clone()]).map(|v| v.to_string()).map_err(|e| e.msg);

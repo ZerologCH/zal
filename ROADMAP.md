@@ -9,65 +9,44 @@ host protocol. Each such break is listed in the changelog with a migration note.
 
 ## Released
 
-**0.1.0 (2026-11-07)**: stage-0 compiler with type, effect and capability
-checking; IR v1 with a verifier; VM with structured concurrency and budgets;
-JSONL host protocol; Cranelift and native x86-64 backends; `zal fmt` and
-`zal check --json`. Details in the changelog.
+- **0.5.0**: type-parameter bounds (`Eq`, `Ord`, `Show`), module re-exports
+  (`pub import`), per-scope `max_parallel`, memory budgets (`max_alloc_bytes`,
+  `BudgetError.Memory`), cross-module rename in `zal lsp`, `unsafe fn
+  Vm::set_native` and `zal_aot::run`, and the 0.4.x soundness and host-cap
+  fixes. Details in [CHANGELOG.md](CHANGELOG.md).
+- **0.4.2**: host-cap enforcement across resume, started tasks counted as
+  steps, `max_parallel: 0` and extreme time limits handled cleanly, IR verifier
+  hardening for unreachable ops and `zal ir`.
+- **0.4.1**: memory-safety fixes for native backends (runtime tag checks in
+  Cranelift, operand-depth bound, host/argument type checks) and timer/memory
+  fixes across all backends.
+- **0.1.0 (2026-11-07)**: stage-0 compiler with type, effect and capability
+  checking; IR v1 with a verifier; VM with structured concurrency and budgets;
+  JSONL host protocol; Cranelift and native x86-64 backends; `zal fmt` and
+  `zal check --json`.
 
-## 0.2: durable workflows (implemented, 0.2.0-dev)
+## 0.2–0.5 capabilities (shipped)
 
-The goal is workflows that survive a crash or restart without repeating work
-that already finished. All of this is implemented on the main branch and
-listed in the changelog; it ships with the 0.2.0 release.
+All features below are implemented and shipped in 0.5.0:
 
-- `checkpoint`: journal the results of completed steps per run and replay
-  them on resume, so a restarted workflow continues where it stopped
-  (SPEC §11).
-- Replay safety checks: the compiler rejects calls that make durable code
-  non-replayable (host calls, `now_ms()`, `sleep`, `race`, `timeout`,
-  `await_any`) outside checkpoints (SPEC §11.1).
-- A reference journal store on the local file system, behind a small storage
-  interface (`JournalStore`) so hosts can plug in their own.
-- Host protocol v2 with run IDs and resume handshakes. The v1 protocol keeps
-  working for workflows without checkpoints.
-- Also in 0.2: `Secret<T>` and the `secret.*` effect (SPEC §12, SECURITY.md).
+- **Durable workflows & secrets (0.2):** `checkpoint` journaling and replay on
+  resume (`FileJournalStore`, `JournalStore` trait, host protocol v2, static
+  replay-safety checks) and `Secret<T>` / `secret.*` with static leak checks
+  and runtime redaction (SPEC §11–12, SECURITY.md).
+- **Modules & language server (0.3, 0.5):** path imports with namespaces, `pub`
+  visibility, re-exports (`pub import`), cycle detection, `$ZAL_PATH` search,
+  and `zal lsp` (diagnostics with fix hints, hover, go-to-definition,
+  completion, formatting, code actions, cross-module rename; SPEC §1, §14).
+  Agent eval v2 ships 31 tasks with offline reference verification on VM and
+  Cranelift (`tests/agent-eval`).
+- **Generics, closures & budgets (0.4, 0.5):** monomorphized generics with
+  `Eq`/`Ord`/`Show` bounds, effect-checked closures, nested narrowing
+  `budget(..)` scopes with timeout, step, tool-call, retry, token, micro-cost,
+  per-scope `max_parallel`, and `max_alloc_bytes` limits, plus a per-crate
+  `unsafe` inventory (SPEC §8.1, §13, SECURITY.md).
 
-## 0.3: editor support and modules (implemented, 0.3.0-dev)
-
-Implemented on the main branch and listed in the changelog; ships with the
-0.3.0 release.
-
-- Modules with their own namespaces: `import "lib/http.zal" as http { get }`,
-  `pub` visibility, cycle detection, `$ZAL_PATH` search; same names in
-  different modules no longer clash (SPEC §1).
-- A language server (`zal lsp`): diagnostics with codes, ranges and fix hints,
-  hover with types and effects, go to definition across modules, completion,
-  formatting, and the fix hints as code actions (SPEC §14).
-- Agent eval v2: 28 tasks with reference solutions verified on the VM and
-  Cranelift, and a harness for measuring models (tests/agent-eval).
-
-Still open: editor packages with syntax highlighting for common editors and
-the first measured model runs of agent eval v2.
-
-## 0.4: richer language (implemented, 0.4.0-dev)
-
-Implemented on the main branch and listed in the changelog; ships with the
-0.4.0 release.
-
-- Generics in user code: type parameters on functions, tasks, workflows,
-  records and enums, inferred or explicit type arguments, across modules;
-  monomorphized, so VM and Cranelift run plain code (SPEC §13).
-- Closures and function values with effect-checked function types
-  (`fn(A) -> R`, `task(A) -> R requires(..)`); `Secret<T>` stays sealed
-  through generics and closures (SPEC §13).
-- Nested budgets: `budget(..) { }` scopes that can only narrow the enclosing
-  budget, with step, tool-call, retry, token and cost limits (integer
-  micro-units), host-reported usage and accounting that survives checkpoint
-  and resume (SPEC §8.1).
-- An `unsafe` audit with a per-crate inventory (SECURITY.md).
-
-Still open: rename in the language server, bounds on type parameters,
-per-scope `max_parallel`, memory budgets.
+Still open from these areas: record-field rename in `zal lsp`, editor packages
+with syntax highlighting, and measured external-model runs of agent eval v2.
 
 ## Towards 1.0: stability
 

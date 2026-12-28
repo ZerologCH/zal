@@ -1,0 +1,2 @@
+module lib
+pub import "core.zal" { hidden }

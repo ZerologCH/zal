@@ -1,6 +1,7 @@
 //! `zal` command line: check, fmt, build, ir, run, test, lsp.
 
-#![forbid(unsafe_code)]
+// Unsafe code only when installing JIT tables via `Vm::set_native` (SECURITY.md, "Unsafe code").
+#![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ use zal_vm::host::{JsonlHost, MockHost, PolicyBroker};
 use zal_vm::value::{from_json, to_json};
 use zal_vm::{Broker, FileJournalStore, Host, Vm};
 
-const USAGE: &str = "zal 0.3 — ZeroLog Agent Language (stage-0)
+const USAGE: &str = "zal 0.5 — ZeroLog Agent Language (stage-0)
 
 usage:
   zal check <file.zal> [--json]              type/effect-check a program (--json: one diagnostic per line, with fix hints)
@@ -146,7 +147,9 @@ fn run_with<H: Host, B: Broker>(prog: &Program, o: &Opts, host: H, broker: B) ->
     };
     let mut vm = Vm::new(prog, host, broker);
     if let Some(m) = &jit {
-        vm.set_native(m.table());
+        // SAFETY: `m` was JIT-compiled from `prog` and outlives `vm`.
+        #[allow(unsafe_code)]
+        unsafe { vm.set_native(m.table()) };
     }
     let durable = match (&o.run_id, &o.journal) {
         (Some(id), Some(dir)) => {
@@ -520,13 +523,17 @@ fn bench(o: &Opts) -> Result<(), String> {
     let fresh = std::env::var("ZAL_BENCH_FRESH_VM").is_ok_and(|v| v == "1");
     let mut vm = Vm::new(&p, MockHost::from_json(&mock)?, PolicyBroker::from_json(&policy)?);
     if let Some(m) = &jit {
-        vm.set_native(m.table());
+        // SAFETY: `m` was JIT-compiled from `p` and outlives `vm`.
+        #[allow(unsafe_code)]
+        unsafe { vm.set_native(m.table()) };
     }
     for i in 0..o.warmup + o.iters {
         if fresh {
             vm = Vm::new(&p, MockHost::from_json(&mock)?, PolicyBroker::from_json(&policy)?);
             if let Some(m) = &jit {
-                vm.set_native(m.table());
+                // SAFETY: `m` was JIT-compiled from `p` and outlives `vm`.
+                #[allow(unsafe_code)]
+                unsafe { vm.set_native(m.table()) };
             }
         }
         vm.host.checksum = 0;
