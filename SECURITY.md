@@ -122,7 +122,7 @@ safe code in `vm/src/budget.rs` and the scheduler.
 
 ## Advisories
 
-### 2026-12-26: limits of the host that did not hold (fixed in 0.4.2, unreleased)
+### 2026-12-28: limits of the host that did not hold (fixed in 0.4.2)
 
 **Affected:** all versions up to and including 0.4.1, on every backend unless a
 point says otherwise. The gaps were listed as known limits in 0.4.1.

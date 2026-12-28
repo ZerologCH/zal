@@ -1253,7 +1253,15 @@ impl Compiler {
     /// on demand (`instantiate_all`).
     fn rigid_check(&mut self, f: &FuncDecl) -> CResult<()> {
         let g = self.gfuncs[&f.name].clone();
-        let (out_len, ckpts, lambdas, reqs, fixups, locals) = (self.out.len(), self.ckpts.len(), self.lambdas.len(), self.inst_reqs.len(), self.fixups.len(), self.locals.len());
+        let (out_len, ckpts, lambdas, reqs, fixups, locals, uncounted_retries) = (
+            self.out.len(),
+            self.ckpts.len(),
+            self.lambdas.len(),
+            self.inst_reqs.len(),
+            self.fixups.len(),
+            self.locals.len(),
+            self.uncounted_retries,
+        );
         let idx = self.out.len() as u32;
         self.out.push(None);
         self.tenv = f.tparams.iter().map(|t| (t.clone(), Ty::Param(t.clone()))).collect();
@@ -1265,6 +1273,7 @@ impl Compiler {
         self.lambdas.truncate(lambdas);
         self.inst_reqs.truncate(reqs);
         self.fixups.truncate(fixups);
+        self.uncounted_retries = uncounted_retries;
         let _ = locals;
         r
     }

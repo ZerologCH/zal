@@ -240,7 +240,9 @@ fn main_inner() -> Result<(), String> {
             Ok(())
         }
         "ir" => {
-            print!("{}", load(&o)?.disassemble());
+            let p = load(&o)?;
+            p.verify()?;
+            print!("{}", p.disassemble());
             Ok(())
         }
         "run" => {

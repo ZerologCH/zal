@@ -67,3 +67,47 @@ fn x64_runs_and_traps_like_the_interpreter() {
     assert!(out[1].contains("integer overflow in +") && out[1].contains("at g (line"), "{}", out[1]);
     assert_eq!(out[..2], out[2..]);
 }
+
+/// Started tasks count as steps in x64 machine code just like in the
+/// interpreter, so a host `max_steps` cap stops a spawn loop on x64 too.
+#[test]
+fn x64_counts_started_tasks_as_steps() {
+    use std::time::Duration;
+    use zal_vm::host::{MockHost, PolicyBroker};
+    let src = "module t
+fn one() -> Int { 1 }
+fn tasks(n: Int) -> Int {
+    let mut i = 0
+    while i < n {
+        let t = spawn one()
+        i = i + await t
+    }
+    i
+}
+fn again() -> Int {
+    let t = spawn again()
+    await t
+}";
+    let p = zal_compiler::compile_source(src, "t.zal").unwrap();
+    assert_eq!(p.ir_version, 1);
+    let m = zal_backend_x64::backend().jit(&p).unwrap();
+    let mut seen = vec![];
+    for native in [false, true] {
+        let mut vm = zal_vm::Vm::new(&p, MockHost::default(), PolicyBroker::new(vec![]));
+        if native {
+            vm.set_native(m.table());
+        }
+        let v = vm.run("tasks", vec![zal_vm::Value::Int(10)]).unwrap();
+        seen.push((v.to_string(), vm.stats.steps));
+    }
+    assert_eq!(seen[0], ("10".to_string(), 20));
+    assert_eq!(seen[0], seen[1], "VM vs x64 (result, steps)");
+
+    let mut broker = PolicyBroker::new(vec![]);
+    broker.caps.max_steps = Some(1000);
+    let mut vm = zal_vm::Vm::new(&p, MockHost::default(), broker);
+    vm.set_native(m.table());
+    vm.set_time_limit(Duration::from_secs(60));
+    assert_eq!(vm.run("again", vec![]).unwrap_err().msg, "budget exceeded: more than 1000 steps");
+    assert!(vm.stats.steps <= 1100, "{} steps before the cap held", vm.stats.steps);
+}

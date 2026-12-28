@@ -8,7 +8,9 @@
 //! `Secret<T>` type. IR v3 (ZAL 0.4) adds nested budget scopes
 //! (`BudgetSpawn`/`BudgetAwait`), retry metering (`RetryTick`) and the step,
 //! retry, token and cost limits of `Budget`. The compiler writes the lowest
-//! version a program needs, so IR files of 0.1 programs stay byte-for-byte v1.
+//! version a program needs, so IR files of 0.1 programs without `retry` stay
+//! byte-for-byte v1 (programs with uncounted `retry` carry the optional
+//! `uncounted_retries` flag).
 //! Generics and closures of ZAL 0.4 need no IR support: the compiler
 //! monomorphizes generic code and turns closures into enum values plus a
 //! dispatch function (defunctionalization), so they run on every backend.

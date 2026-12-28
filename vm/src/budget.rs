@@ -22,7 +22,7 @@ use zal_ir::{Budget, BUDGET_ERRORS};
 /// Resources used by a run, a scope or a checkpoint body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Calls plus taken backward jumps (loop iterations).
+    /// Calls, started tasks, and taken backward jumps (loop iterations).
     pub steps: u64,
     pub tool_calls: u64,
     /// Repeated `retry` attempts (the first attempt is not a retry).

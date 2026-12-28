@@ -49,7 +49,7 @@ mod lang04 {
     include!("../../../vm/tests/lang04.rs");
 }
 
-/// Steps (calls plus taken backward jumps) are counted identically by the
+/// Steps (calls, started tasks, and taken backward jumps) are counted identically by the
 /// interpreter and by machine code, so `max_steps` decides the same on both.
 #[test]
 fn step_counts_match_the_interpreter() {

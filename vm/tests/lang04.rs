@@ -574,6 +574,165 @@ fn a_host_retry_cap_is_refused_when_nothing_would_count_retries() {
     // Without `retry` there is nothing to count.
     let p = compile("module t\nfn f() -> Int { 1 }");
     assert_eq!(int(&Vm::new(&p, mock(&[]), broker()).run("f", vec![]).unwrap()), 1);
+    // An uninstantiated generic with `retry` does not taint the program; an
+    // instantiated one does.
+    let unused = compile(
+        "module t\nfn dead<T>(x: T) -> Result<T, Str> { retry(3) { Ok(x) } }\nfn ok() -> Int { 7 }",
+    );
+    assert!(!unused.uncounted_retries);
+    assert_eq!(int(&Vm::new(&unused, host(), broker()).run("ok", vec![]).unwrap()), 7);
+    let used = compile(
+        "module t\nfn live<T>(x: T) -> Result<T, Str> { retry(3) { Ok(x) } }\nfn run() -> Result<Int, Str> { live(1) }",
+    );
+    assert!(used.uncounted_retries);
+}
+
+#[test]
+fn resuming_uncounted_retries_program_matches_journal_without_the_flag() {
+    let p = compile(PLAIN);
+    assert!(p.uncounted_retries);
+    assert!(p.to_json().contains("\"uncounted_retries\""));
+    let old = zal_ir::Program { uncounted_retries: false, ..p.clone() };
+    assert!(!old.to_json().contains("\"uncounted_retries\""));
+
+    let store = InMemoryJournalStore::new();
+    let mut b1 = grants(&["tool.ask"]);
+    b1.caps.max_tool_calls = Some(1);
+    let mut vm1 = Vm::new(&old, mock(&[("ask", usage(40, 7))]), b1);
+    vm1.set_journal("r", Box::new(store.clone())).unwrap();
+    assert_eq!(vm1.run("steps3", vec![]).unwrap_err().msg, "budget exceeded: more than 1 tool calls");
+
+    let mut vm2 = Vm::new(&p, mock(&[("ask", usage(40, 7))]), grants(&["tool.ask"]));
+    vm2.set_journal("r", Box::new(store)).unwrap();
+    assert_eq!(int(&vm2.run("steps3", vec![]).unwrap()), 3 * (6 + 50));
+    assert_eq!(vm2.stats.replayed, 1);
+    assert_eq!(vm2.host.log.len(), 2, "checkpoint s1 replayed without re-running ask");
+}
+
+#[test]
+fn a_step_budget_scope_stops_at_a_task_start() {
+    let src = "module t
+fn one() -> Int { 1 }
+fn hit() -> Int {
+    match budget(max_steps: 1) {
+        let a = spawn one()
+        let b = spawn one()
+        await a + await b
+    } {
+        Ok(v) => v,
+        Err(e) => match e { BudgetError.Steps => -3, _ => -9 },
+    }
+}
+fn fit() -> Int {
+    match budget(max_steps: 2) {
+        let a = spawn one()
+        let b = spawn one()
+        await a + await b
+    } {
+        Ok(v) => v,
+        Err(_) => -9,
+    }
+}";
+    let p = compile(src);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("hit", vec![]).unwrap()), -3);
+    assert_eq!(int(&vm.run("fit", vec![]).unwrap()), 2);
+}
+
+#[test]
+fn budget_spawn_counts_as_one_step() {
+    let src = "module t
+fn one_scope() -> Int {
+    match budget(max_steps: 10) { 1 } { Ok(v) => v, Err(_) => 0 }
+}
+fn two_scopes() -> Int {
+    let a = match budget(max_steps: 10) { 1 } { Ok(v) => v, Err(_) => 0 }
+    let b = match budget(max_steps: 10) { 1 } { Ok(v) => v, Err(_) => 0 }
+    a + b
+}";
+    let p = compile(src);
+    let mut vm = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm.run("one_scope", vec![]).unwrap()), 1);
+    assert_eq!(vm.stats.steps, 1);
+
+    let mut vm2 = Vm::new(&p, mock(&[]), grants(&[]));
+    assert_eq!(int(&vm2.run("two_scopes", vec![]).unwrap()), 2);
+    assert_eq!(vm2.stats.steps, 2);
+
+    let mut broker = grants(&[]);
+    broker.caps.max_steps = Some(1);
+    let mut vm3 = Vm::new(&p, mock(&[]), broker);
+    let err = vm3.run("two_scopes", vec![]).unwrap_err();
+    assert_eq!(err.msg, "budget exceeded: more than 1 steps");
+    assert!(err.trace.iter().any(|l| l.contains("two_scopes (line 7)")), "{:?}", err.trace);
+}
+
+#[test]
+fn calls_replayed_resets_when_a_vm_is_reused() {
+    let src = "module t
+extern tool ask(q: Str) -> Str
+task steps3() -> Int requires tool.ask {
+    let a = checkpoint \"s1\" { len(ask(\"a\")) }
+    let b = checkpoint \"s2\" { len(ask(\"b\")) }
+    let c = checkpoint \"s3\" { len(ask(\"c\")) }
+    a + b + c
+}
+task two() -> Int requires tool.ask { len(ask(\"x\")) + len(ask(\"y\")) }";
+    let p = compile(src);
+    let store = InMemoryJournalStore::new();
+    let cap2 = || {
+        let mut b = grants(&["tool.ask"]);
+        b.caps.max_tool_calls = Some(2);
+        b
+    };
+    let mut seed = Vm::new(&p, mock(&[("ask", usage(1, 1))]), cap2());
+    seed.set_journal("r", Box::new(store.clone())).unwrap();
+    assert_eq!(seed.run("steps3", vec![]).unwrap_err().msg, "budget exceeded: more than 2 tool calls");
+
+    let mut vm = Vm::new(&p, mock(&[("ask", usage(1, 1))]), cap2());
+    vm.set_journal("r", Box::new(store)).unwrap();
+    assert_eq!(vm.run("steps3", vec![]).unwrap_err().msg, "budget exceeded: more than 2 tool calls");
+    assert_eq!(vm.stats.replayed, 2);
+
+    // Reusing the same VM for a fresh run resets `calls_replayed`.
+    vm.take_journal();
+    assert_eq!(int(&vm.run("two", vec![]).unwrap()), 12);
+}
+
+#[test]
+fn declared_max_tool_calls_stays_per_process_on_resume() {
+    let src = "module t
+extern tool ask(q: Str) -> Str
+workflow w() -> Int requires tool.ask budget { max_tool_calls: 2 } {
+    let a = checkpoint \"s1\" { len(ask(\"a\")) }
+    let b = checkpoint \"s2\" { len(ask(\"b\")) }
+    let c = checkpoint \"s3\" { len(ask(\"c\")) }
+    a + b + c
+}";
+    let p = compile(src);
+    let store = InMemoryJournalStore::new();
+
+    let mut vm1 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), grants(&["tool.ask"]));
+    vm1.set_journal("r", Box::new(store.clone())).unwrap();
+    assert_eq!(vm1.run("w", vec![]).unwrap_err().msg, "budget exceeded: more than 2 tool calls");
+    assert_eq!(vm1.host.log.len(), 2);
+
+    let mut vm2 = Vm::new(&p, mock(&[("ask", usage(1, 1))]), grants(&["tool.ask"]));
+    vm2.set_journal("r", Box::new(store)).unwrap();
+    assert_eq!(int(&vm2.run("w", vec![]).unwrap()), 18);
+    assert_eq!(vm2.stats.replayed, 2);
+    assert_eq!(vm2.host.log.len(), 1, "only checkpoint s3 ran in the resumed process");
+}
+
+#[test]
+fn verifier_refuses_zero_max_parallel() {
+    let mut p = compile("module t\nfn f() -> Int { 1 }");
+    p.functions[0].budget = Some(zal_ir::Budget { max_parallel: Some(0), ..Default::default() });
+    let e = p.verify().unwrap_err();
+    assert!(e.contains("`max_parallel` 0"), "{e}");
+    let mut vm = zal_vm::Vm::new(&p, mock(&[]), grants(&[]));
+    let e = vm.run("f", vec![]).unwrap_err().msg;
+    assert!(e.contains("`max_parallel` 0"), "{e}");
 }
 
 #[test]

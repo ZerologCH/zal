@@ -609,6 +609,8 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         self.budget.max_retries = tighter(self.budget.max_retries, caps.max_retries);
         self.budget.max_tokens = tighter(self.budget.max_tokens, caps.max_tokens);
         self.budget.max_cost_micros = tighter(self.budget.max_cost_micros, caps.max_cost_micros);
+        // First: the host must see the old run's cancels before the new run starts.
+        self.reset_run();
         if caps.max_retries.is_some() && self.prog.uncounted_retries {
             return trap(
                 "the host limits `max_retries`, but this program was compiled without a retry counter; name `max_retries` in its budget and compile it again",
@@ -631,8 +633,6 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                 }
             }
         }
-        // First: the host must see the old run's cancels before the new run starts.
-        self.reset_run();
         self.begin_durable(entry, &args, fidx)?;
         self.nfib = 0;
         let root = self.new_fiber(fidx, args);
@@ -1049,7 +1049,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
         if n == 0 {
             return Ok(false);
         }
-        self.stats.steps += n as u64;
+        self.stats.steps = self.stats.steps.saturating_add(n as u64);
         self.charge(fid, Usage { steps: n as u64, ..Usage::default() })
     }
 
@@ -2046,6 +2046,7 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                     push!(Value::Task(c));
                     // A started task is a step like a call: a task that only
                     // starts tasks would otherwise never count.
+                    save!();
                     if self.charge_steps(fid, 1)? {
                         stop_here!();
                     }
@@ -2057,11 +2058,12 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                         self.durable_spawn(fid, c);
                     }
                     let limits = prog.functions[fi as usize].budget.clone().unwrap_or_default();
-                    let deadline = limits.timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+                    let deadline = limits.timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms.max(0) as u64)));
                     let mut ms = self.fibers[fid as usize].meters.clone();
                     ms.push(Rc::new(Meter::new(MeterKind::Scope(c), limits, deadline)));
                     self.fibers[c as usize].meters = ms;
                     push!(Value::Task(c));
+                    save!();
                     if self.charge_steps(fid, 1)? {
                         stop_here!();
                     }
@@ -2194,9 +2196,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                         push!(Value::Variant(0, None));
                     } else {
                         if f.deadline.is_none() {
-                            let d = now + Duration::from_millis(ms.max(0) as u64);
-                            f.deadline = Some(d);
-                            self.timers.push(Reverse((d, fid, f.gen)));
+                            if let Some(d) = now.checked_add(Duration::from_millis(ms.max(0) as u64)) {
+                                f.deadline = Some(d);
+                                self.timers.push(Reverse((d, fid, f.gen)));
+                            }
                         }
                         self.add_awaiter(c, fid);
                         suspend_here!();
@@ -2548,9 +2551,10 @@ impl<'p, H: Host, B: Broker> Vm<'p, H, B> {
                         stack.push(Value::Unit);
                     }
                     None => {
-                        let d = now + Duration::from_millis(ms as u64);
-                        f.deadline = Some(d);
-                        self.timers.push(Reverse((d, fid, f.gen)));
+                        if let Some(d) = now.checked_add(Duration::from_millis(ms as u64)) {
+                            f.deadline = Some(d);
+                            self.timers.push(Reverse((d, fid, f.gen)));
+                        }
                         return Ok(Some(BuiltinStep::Block));
                     }
                 }
